@@ -37,6 +37,36 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _normalize_id_series(df: pd.DataFrame, col: str) -> pd.Series:
+    if df is None or df.empty or col not in df.columns:
+        return pd.Series(dtype=str)
+    s = df[col].astype(str).str.strip().str.lstrip("'").replace({"nan": "", "None": ""})
+    if col == "MaLop":
+        s = s.apply(lambda x: x.zfill(2) if x.isdigit() and len(x) == 1 else x)
+    return s
+
+
+def _filter_admin_df(df: pd.DataFrame, lop_filter: str, mssv_query: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
+    if lop_filter != "Tất cả":
+        if "MaLop" not in out.columns:
+            return out.iloc[0:0]
+        lop_series = _normalize_id_series(out, "MaLop")
+        out = out[lop_series == str(lop_filter).strip()]
+
+    q = (mssv_query or "").strip().lower()
+    if q:
+        if "MSSV" not in out.columns:
+            return out.iloc[0:0]
+        mssv_series = _normalize_id_series(out, "MSSV").str.lower()
+        out = out[mssv_series.str.contains(q, regex=False)]
+
+    return out
+
+
 # ==============================================================================
 # KẾT NỐI GOOGLE SHEETS TRÊN DRIVE
 # ==============================================================================
@@ -63,7 +93,7 @@ def load_tab_df(tab_name: str) -> pd.DataFrame:
     df = pd.DataFrame(records)
     for col in ["MSSV", "MaLop", "MaNhom", "NhomDuocGopY"]:
         if col in df.columns:
-            df[col] = df[col].astype(str).str.strip().replace({"nan": "", "None": ""})
+            df[col] = _normalize_id_series(df, col)
     return df
 
 
@@ -346,23 +376,50 @@ def render_student_app():
 def render_admin_app():
     with st.sidebar:
         st.markdown("### 👩‍🏫 Giảng viên (Admin)")
+        if st.button("🔄 Tải lại dữ liệu Sheets", use_container_width=True):
+            st.cache_resource.clear()
+            st.rerun()
         if st.button("Đăng xuất", use_container_width=True):
             st.session_state["user"] = None
             st.session_state["is_admin"] = False
             st.rerun()
 
     st.title("📊 Bảng điều khiển Giảng viên — SE 502045")
-    df_sv = load_tab_df("Students")
-    df_p1 = load_tab_df("Phieu1_AI_Audit")
-    df_p2 = load_tab_df("Phieu2_KhaoSat")
-    df_p3 = load_tab_df("Phieu3_PhanBien")
 
-    lop_filter = st.selectbox("Lọc theo Mã lớp", ["Tất cả", "06", "07"])
-    if lop_filter != "Tất cả":
-        df_sv = df_sv[df_sv["MaLop"] == lop_filter] if not df_sv.empty else df_sv
-        df_p1 = df_p1[df_p1["MaLop"] == lop_filter] if not df_p1.empty else df_p1
-        df_p2 = df_p2[df_p2["MaLop"] == lop_filter] if not df_p2.empty else df_p2
-        df_p3 = df_p3[df_p3["MaLop"] == lop_filter] if not df_p3.empty else df_p3
+    def safe_load(tab_name: str) -> pd.DataFrame:
+        try:
+            return load_tab_df(tab_name)
+        except Exception as exc:
+            st.warning(f"Không tải được tab `{tab_name}`: {exc}")
+            return pd.DataFrame()
+
+    raw_sv = safe_load("Students")
+    raw_p1 = safe_load("Phieu1_AI_Audit")
+    raw_p2 = safe_load("Phieu2_KhaoSat")
+    raw_p3 = safe_load("Phieu3_PhanBien")
+
+    detected_classes = sorted(
+        {c for c in _normalize_id_series(raw_sv, "MaLop").tolist() if c}
+    )
+    class_options = ["Tất cả"] + (detected_classes or ["06", "07"])
+
+    col_lop, col_mssv = st.columns([1, 2])
+    with col_lop:
+        lop_filter = st.selectbox("Lọc theo Mã lớp", class_options)
+    with col_mssv:
+        mssv_query = st.text_input(
+            "Tìm theo MSSV",
+            placeholder="Nhập MSSV (ví dụ: 52500028 hoặc một phần mã)",
+        )
+
+    df_sv = _filter_admin_df(raw_sv, lop_filter, mssv_query)
+    df_p1 = _filter_admin_df(raw_p1, lop_filter, mssv_query)
+    df_p2 = _filter_admin_df(raw_p2, lop_filter, mssv_query)
+    df_p3 = _filter_admin_df(raw_p3, lop_filter, mssv_query)
+
+    st.caption(
+        f"Đang hiển thị — Lớp: **`{lop_filter}`** | MSSV: **`{mssv_query.strip() or 'Tất cả'}`**"
+    )
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Tổng SV", len(df_sv))
@@ -373,16 +430,36 @@ def render_admin_app():
     ta, tb, tc, td = st.tabs(["Students & Nhóm", "Phiếu 1", "Phiếu 2", "Phiếu 3"])
     with ta:
         st.dataframe(df_sv, use_container_width=True)
-        st.download_button("Tải Students CSV", df_sv.to_csv(index=False).encode("utf-8-sig"), "students_export.csv", "text/csv")
+        st.download_button(
+            "Tải Students CSV",
+            df_sv.to_csv(index=False).encode("utf-8-sig"),
+            "students_export.csv",
+            "text/csv",
+        )
     with tb:
         st.dataframe(df_p1, use_container_width=True)
-        st.download_button("Tải Phiếu 1 CSV", df_p1.to_csv(index=False).encode("utf-8-sig"), "phieu1_export.csv", "text/csv")
+        st.download_button(
+            "Tải Phiếu 1 CSV",
+            df_p1.to_csv(index=False).encode("utf-8-sig"),
+            "phieu1_export.csv",
+            "text/csv",
+        )
     with tc:
         st.dataframe(df_p2, use_container_width=True)
-        st.download_button("Tải Phiếu 2 CSV", df_p2.to_csv(index=False).encode("utf-8-sig"), "phieu2_export.csv", "text/csv")
+        st.download_button(
+            "Tải Phiếu 2 CSV",
+            df_p2.to_csv(index=False).encode("utf-8-sig"),
+            "phieu2_export.csv",
+            "text/csv",
+        )
     with td:
         st.dataframe(df_p3, use_container_width=True)
-        st.download_button("Tải Phiếu 3 CSV", df_p3.to_csv(index=False).encode("utf-8-sig"), "phieu3_export.csv", "text/csv")
+        st.download_button(
+            "Tải Phiếu 3 CSV",
+            df_p3.to_csv(index=False).encode("utf-8-sig"),
+            "phieu3_export.csv",
+            "text/csv",
+        )
 
 
 if st.session_state["is_admin"]:
