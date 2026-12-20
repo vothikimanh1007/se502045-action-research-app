@@ -1,9 +1,11 @@
 import hashlib
+import io
 import uuid
 from datetime import datetime
 
 import gspread
 import pandas as pd
+import qrcode
 import streamlit as st
 from google.oauth2.service_account import Credentials
 
@@ -25,6 +27,10 @@ UNIT_OPTIONS = [
     "Unit 5 (Tuần 11-12: Kiểm thử phần mềm)",
 ]
 
+# Link khảo sát chính thức
+SURVEY_COMPREHENSIVE_URL = "https://forms.gle/XghVDJ1wwiVZaMP86"
+SURVEY_WEEKLY_URL = "https://forms.gle/ekW8xgZT9onF2h7b9"
+
 ADMIN_USER = st.secrets.get("ADMIN_USER", "admin_tdtu")
 ADMIN_PASSWORD = st.secrets.get("ADMIN_PASSWORD", "se502045@2026")
 
@@ -35,6 +41,69 @@ def hash_password(pwd: str) -> str:
 
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def make_qr_bytes(url: str) -> bytes:
+    """Tạo ảnh PNG QR code trực tiếp trong bộ nhớ."""
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        box_size=10,
+        border=3,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="#0F172A", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_survey_cards(compact: bool = False):
+    """Hiển thị link + mã QR cho 2 khảo sát Toàn diện & Hằng tuần."""
+    if compact:
+        st.markdown("### 📋 Khảo sát nhanh")
+        st.markdown(
+            f"- [Khảo sát toàn diện (Tuần 1 / 15)]({SURVEY_COMPREHENSIVE_URL})\n"
+            f"- [Khảo sát hằng tuần]({SURVEY_WEEKLY_URL})"
+        )
+        with st.expander("📱 Hiện mã QR 2 khảo sát"):
+            st.caption("Khảo sát toàn diện")
+            st.image(make_qr_bytes(SURVEY_COMPREHENSIVE_URL), use_container_width=True)
+            st.caption("Khảo sát hằng tuần")
+            st.image(make_qr_bytes(SURVEY_WEEKLY_URL), use_container_width=True)
+        return
+
+    st.markdown("### 📋 Link & Mã QR Khảo sát (SE 502045)")
+    col1, col2 = st.columns(2)
+    with col1:
+        st.info(
+            "**1. Khảo sát Toàn diện** *(Trải nghiệm Học tập, AI & Tâm lý - Sức khỏe)*\n\n"
+            f"Link: [{SURVEY_COMPREHENSIVE_URL}]({SURVEY_COMPREHENSIVE_URL})"
+        )
+        qr_comp = make_qr_bytes(SURVEY_COMPREHENSIVE_URL)
+        st.image(qr_comp, caption="Quét mã QR — Khảo sát Toàn diện", width=220)
+        st.download_button(
+            "⬇️ Tải ảnh QR Khảo sát Toàn diện (PNG)",
+            data=qr_comp,
+            file_name="qr_khao_sat_toan_dien.png",
+            mime="image/png",
+            key="dl_qr_comp",
+        )
+    with col2:
+        st.info(
+            "**2. Khảo sát Hằng tuần** *(Theo dõi tiến trình & phản tư AI)*\n\n"
+            f"Link: [{SURVEY_WEEKLY_URL}]({SURVEY_WEEKLY_URL})"
+        )
+        qr_week = make_qr_bytes(SURVEY_WEEKLY_URL)
+        st.image(qr_week, caption="Quét mã QR — Khảo sát Hằng tuần", width=220)
+        st.download_button(
+            "⬇️ Tải ảnh QR Khảo sát Hằng tuần (PNG)",
+            data=qr_week,
+            file_name="qr_khao_sat_hang_tuan.png",
+            mime="image/png",
+            key="dl_qr_week",
+        )
 
 
 def _normalize_id_series(df: pd.DataFrame, col: str) -> pd.Series:
@@ -144,7 +213,11 @@ def render_login():
         "Phiếu 2 (Khảo sát thực tế) và Phiếu 3 (Phản biện đồng đẳng theo chặng)"
     )
 
-    tab_sv, tab_admin = st.tabs(["👨‍🎓 Sinh viên đăng nhập", "👩‍🏫 Giảng viên (Admin)"])
+    tab_sv, tab_admin, tab_ks = st.tabs([
+        "👨‍🎓 Sinh viên đăng nhập",
+        "👩‍🏫 Giảng viên (Admin)",
+        "📋 Khảo sát & QR Code",
+    ])
 
     with tab_sv:
         with st.form("sv_login_form"):
@@ -185,6 +258,9 @@ def render_login():
                     st.rerun()
                 else:
                     st.error("Sai tài khoản hoặc mật khẩu Admin.")
+
+    with tab_ks:
+        render_survey_cards(compact=False)
 
 
 # ==============================================================================
@@ -285,6 +361,8 @@ def render_student_app():
         st.write(f"**Lớp:** `{user['MaLop'] or 'Chưa xác nhận'}`")
         st.write(f"**Mã nhóm:** `{user['MaNhom'] or 'Chưa đăng ký'}`")
         st.divider()
+        render_survey_cards(compact=True)
+        st.divider()
         with st.expander("🔑 Đổi mật khẩu"):
             np1 = st.text_input("Mật khẩu mới", type="password", key="np1")
             np2 = st.text_input("Nhập lại mật khẩu", type="password", key="np2")
@@ -319,10 +397,11 @@ def render_student_app():
     c2.metric("Phiếu 2 (Khảo sát thực tế)", len(my_p2))
     c3.metric("Phiếu 3 (Phản biện chặng)", len(my_p3))
 
-    t1, t2, t3, t4 = st.tabs([
+    t1, t2, t3, t4, t5 = st.tabs([
         "📝 Phiếu 1: AI-Audit Log",
         "🎤 Phiếu 2: Khảo sát thực tế",
         "🤝 Phiếu 3: Phản biện chặng",
+        "📋 Khảo sát & QR Code",
         "⚙️ Cập nhật nhóm",
     ])
 
@@ -419,6 +498,9 @@ def render_student_app():
             )
 
     with t4:
+        render_survey_cards(compact=False)
+
+    with t5:
         render_group_registration(user)
 
 
@@ -428,6 +510,8 @@ def render_student_app():
 def render_admin_app():
     with st.sidebar:
         st.markdown("### 👩‍🏫 Giảng viên (Admin)")
+        render_survey_cards(compact=True)
+        st.divider()
         if st.button("🔄 Tải lại dữ liệu Sheets", use_container_width=True):
             st.cache_resource.clear()
             st.rerun()
@@ -479,7 +563,13 @@ def render_admin_app():
     m3.metric("Phiếu 2 đã nộp", len(df_p2))
     m4.metric("Phiếu 3 đã nộp", len(df_p3))
 
-    ta, tb, tc, td = st.tabs(["Students & Nhóm", "Phiếu 1", "Phiếu 2", "Phiếu 3"])
+    ta, tb, tc, td, te = st.tabs([
+        "Students & Nhóm",
+        "Phiếu 1",
+        "Phiếu 2",
+        "Phiếu 3",
+        "📋 Khảo sát & QR Code",
+    ])
     with ta:
         st.dataframe(df_sv, use_container_width=True)
         st.download_button(
@@ -512,6 +602,8 @@ def render_admin_app():
             "phieu3_export.csv",
             "text/csv",
         )
+    with te:
+        render_survey_cards(compact=False)
 
 
 if st.session_state["is_admin"]:
