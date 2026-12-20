@@ -27,6 +27,9 @@ UNIT_OPTIONS = [
     "Unit 5 (Tuần 11-12: Kiểm thử phần mềm)",
 ]
 
+MAX_GROUPS = 12
+TEST_MSSV = "1"
+
 # Link khảo sát chính thức
 SURVEY_COMPREHENSIVE_URL = "https://forms.gle/XghVDJ1wwiVZaMP86"
 SURVEY_WEEKLY_URL = "https://forms.gle/ekW8xgZT9onF2h7b9"
@@ -266,10 +269,6 @@ def render_login():
 # ==============================================================================
 # XÁC NHẬN MÃ LỚP (06 / 07) & NHẬP SỐ THỨ TỰ NHÓM -> MÃ CHUẨN (0601 / 0702)
 # ==============================================================================
-MAX_GROUPS = 12
-TEST_MSSV = "1"
-
-
 def render_group_registration(user: dict):
     mssv = str(user.get("MSSV", "")).strip()
     is_test_user = mssv == TEST_MSSV
@@ -392,10 +391,19 @@ def render_student_app():
     my_p2 = df_p2[df_p2["MSSV"] == user["MSSV"]] if not df_p2.empty else pd.DataFrame()
     my_p3 = df_p3[df_p3["MSSV"] == user["MSSV"]] if not df_p3.empty else pd.DataFrame()
 
-    c1, c2, c3 = st.columns(3)
+    # Lọc các Phiếu 3 góp ý gửi ĐẾN nhóm hiện tại của sinh viên
+    my_group_code = str(user.get("MaNhom", "")).strip().upper()
+    if not df_p3.empty and "NhomDuocGopY" in df_p3.columns and my_group_code:
+        target_series = df_p3["NhomDuocGopY"].astype(str).str.strip().str.lstrip("'").str.upper()
+        p3_received = df_p3[target_series == my_group_code].copy()
+    else:
+        p3_received = pd.DataFrame()
+
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Phiếu 1 (AI-Audit Log)", len(my_p1))
     c2.metric("Phiếu 2 (Khảo sát thực tế)", len(my_p2))
-    c3.metric("Phiếu 3 (Phản biện chặng)", len(my_p3))
+    c3.metric("Phiếu 3 đã gửi", len(my_p3))
+    c4.metric(f"Nhận xét gửi đến {my_group_code}", len(p3_received))
 
     t1, t2, t3, t4, t5 = st.tabs([
         "📝 Phiếu 1: AI-Audit Log",
@@ -480,21 +488,48 @@ def render_student_app():
                 if not target or not s1:
                     st.warning("Vui lòng nhập Mã nhóm được góp ý và Điểm mạnh.")
                 else:
+                    clean_target = target.strip().upper().lstrip("'")
                     append_row("Phieu3_PhanBien", [
                         str(uuid.uuid4())[:8], user["MSSV"], user["HoTen"],
                         f"'{user['MaLop']}", f"'{user['MaNhom']}",
-                        u3, f"'{target.strip()}", s1, s2, s3, now_str()
+                        u3, f"'{clean_target}", s1, s2, s3, now_str()
                     ])
-                    st.success("Đã lưu Phiếu 3 lên Google Sheets!")
+                    st.success(f"Đã lưu Phiếu 3 gửi đến nhóm `{clean_target}` trên Google Sheets!")
                     st.rerun()
+
+        st.divider()
+        st.markdown(f"#### 📥 Nhận xét nhóm tôi (`{my_group_code}`) nhận được ({len(p3_received)} phiếu)")
+        if p3_received.empty:
+            st.info(f"Hiện chưa có phiếu phản biện nào gửi đến mã nhóm `{my_group_code}`.")
+        else:
+            rec_cols = [
+                c for c in ["Unit", "MaNhom", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"]
+                if c in p3_received.columns
+            ]
+            st.dataframe(
+                p3_received[rec_cols].rename(columns={"MaNhom": "TuNhom"}),
+                use_container_width=True,
+            )
+            st.download_button(
+                f"⬇️ Tải nhận xét gửi đến nhóm {my_group_code} (CSV)",
+                p3_received[rec_cols].rename(columns={"MaNhom": "TuNhom"}).to_csv(index=False).encode("utf-8-sig"),
+                f"Phieu3_NhanDuoc_{my_group_code}.csv",
+                "text/csv",
+                key="dl_p3_received",
+            )
+
         if not my_p3.empty:
-            st.markdown("#### Lịch sử Phiếu 3 của tôi")
-            st.dataframe(my_p3[["Unit", "NhomDuocGopY", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"]], use_container_width=True)
+            st.markdown("#### 📤 Lịch sử Phiếu 3 của tôi (đã gửi đi)")
+            st.dataframe(
+                my_p3[["Unit", "NhomDuocGopY", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"]],
+                use_container_width=True,
+            )
             st.download_button(
                 "⬇️ Tải Phiếu 3 của tôi (CSV gửi nhóm trưởng)",
                 my_p3.to_csv(index=False).encode("utf-8-sig"),
                 f"Phieu3_{user['MSSV']}_{user['MaNhom']}.csv",
                 "text/csv",
+                key="dl_p3_sent",
             )
 
     with t4:
