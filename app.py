@@ -450,6 +450,16 @@ def render_student_app():
     with t1:
         st.subheader("Thêm mới Phiếu 1 — Nhật ký kiểm chứng AI")
         st.caption("Quy tắc **AI-Last Rule**: Tự ghi ý tưởng gốc trước khi hỏi AI.")
+        with st.expander("👀 Xem mẫu Phiếu 1 đạt chuẩn (Unit 2)"):
+            st.markdown(
+                """
+                - **Tên bài tập / Chức năng:** Viết User Story cho chức năng đặt lịch khám/đăng ký dịch vụ.
+                - **1. Ý tưởng gốc (Trước khi hỏi AI):** Người dùng chọn ngày/giờ trống, nhập SĐT và nhận mã xác nhận. Nếu trùng lịch thì báo lỗi để chọn lại giờ khác.
+                - **2. Prompt & Tóm tắt đầu ra của AI:** *"Hãy viết 3 User Story cho chức năng đặt lịch."* → AI trả về 3 câu chung chung (đăng ký, xem lịch, hủy lịch), thiếu Acceptance Criteria về trùng giờ hoặc giới hạn hủy.
+                - **3. Điểm AI sai / thiếu thực tế:** Bỏ sót ràng buộc **không cho hủy sát giờ** (dưới 2 giờ) và chưa xử lý 2 người bấm chọn cùng một khung giờ cùng lúc.
+                - **4. Quyết định cuối & Lý do:** Giữ khung User Story của AI nhưng bổ sung 2 Acceptance Criteria: khóa slot 5 phút khi đang thao tác và chặn hủy nếu còn dưới 2 giờ.
+                """
+            )
         with st.form("form_p1", clear_on_submit=True):
             u = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p1u")
             task = st.text_input("Tên bài tập / Chức năng phụ trách")
@@ -530,6 +540,17 @@ def render_student_app():
     with t2:
         st.subheader("Thêm mới Phiếu 2 — Khảo sát nhu cầu thực tế")
         st.caption("Nguyên tắc 3 KHÔNG: Không hỏi Có/Không • Không hỏi giả định • Không dùng thuật ngữ chuyên ngành.")
+        with st.expander("👀 Xem mẫu Phiếu 2 đạt chuẩn"):
+            st.markdown(
+                """
+                - **Đối tượng được hỏi:** Nhân viên lễ tân / trực quầy tiếp nhận.
+                - **Q1 (Rắc rối mất thời gian):** Khách gọi hỏi giờ trống liên tục rồi đổi giờ phút chót, phải gạch xóa sổ tay và nhắn lại bộ phận phụ trách nên dễ sót.
+                - **Q2 (Cách xử lý hiện tại):** Ghi tạm ra sổ giấy rồi cuối buổi mới nhập lại Excel chung.
+                - **Q3 (Bất tiện nhất):** Không biết ngay ai vừa đổi lịch nếu người trực ca trước chưa kịp cập nhật Excel.
+                - **Q4 (Kết quả mong muốn):** Nhìn thấy ngay lịch trống theo ca trong ngày và có nút dời lịch tự báo cho người liên quan.
+                - **Đối chiếu Anti-AI:** AI dự đoán người dùng ưu tiên *"chatbot tự động 24/7"*, nhưng người dùng thật cần **màn hình lịch đồng bộ theo ca để tránh trùng/sót** trước khi nghĩ đến chatbot.
+                """
+            )
         with st.form("form_p2", clear_on_submit=True):
             role = st.text_input("Đối tượng được hỏi (vai trò)")
             dt = st.date_input("Ngày thực hiện")
@@ -607,6 +628,15 @@ def render_student_app():
     # ------------------------------------------------------------------ PHIẾU 3
     with t3:
         st.subheader("Thêm mới Phiếu 3 — Phản biện & phản hồi đồng đẳng")
+        with st.expander("👀 Xem mẫu Phiếu 3 đạt chuẩn (Unit 3)"):
+            st.markdown(
+                """
+                - **Mã nhóm được góp ý:** `0603`
+                - **1. Điểm mạnh (Strength):** Sơ đồ Use Case tách rõ 3 vai trò (Khách, Nhân viên, Quản trị) và luồng đặt lịch có ghi chú ràng buộc trạng thái rõ ràng.
+                - **2. Lỗ hổng / nghi ngờ AI sao chép (Gap):** Biểu đồ Sequence thanh toán thiếu nhánh xử lý lỗi/timeout; tên một số lớp (`PaymentGatewayAdapter`, `AsyncEventDispatcher`) khá hàn lâm, có thể lấy nguyên mẫu AI mà chưa gắn với phạm vi bài tập.
+                - **3. Hành động đề xuất sửa tuần tới:** Bổ sung nhánh `alt` (Thành công / Thất bại) cho Sequence thanh toán và bỏ các lớp trung gian chưa dùng đến.
+                                """
+            )
         with st.form("form_p3", clear_on_submit=True):
             u3 = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p3u")
             target = st.text_input("Mã nhóm được góp ý (ví dụ: 0703 hoặc 0602)")
