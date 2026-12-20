@@ -190,36 +190,88 @@ def render_login():
 # ==============================================================================
 # XÁC NHẬN MÃ LỚP (06 / 07) & NHẬP SỐ THỨ TỰ NHÓM -> MÃ CHUẨN (0601 / 0702)
 # ==============================================================================
+MAX_GROUPS = 12
+TEST_MSSV = "1"
+
+
 def render_group_registration(user: dict):
+    mssv = str(user.get("MSSV", "")).strip()
+    is_test_user = mssv == TEST_MSSV
+
     st.warning("⚠️ Vui lòng xác nhận **Mã lớp** và nhập **Số thứ tự nhóm** trước khi điền các phiếu.")
-    with st.form("group_setup_form"):
-        st.subheader("Xác nhận Lớp & Đăng ký Nhóm")
-        ma_lop = st.radio(
-            "Bước 1 — Xác nhận bạn thuộc lớp mã nào?",
-            options=CLASS_OPTIONS,
-            index=CLASS_OPTIONS.index(user["MaLop"]) if user["MaLop"] in CLASS_OPTIONS else 0,
+    st.subheader("Xác nhận Lớp & Đăng ký Nhóm")
+
+    current_lop = str(user.get("MaLop", "")).strip()
+    default_lop_idx = CLASS_OPTIONS.index(current_lop) if current_lop in CLASS_OPTIONS else 0
+
+    ma_lop = st.radio(
+        "Bước 1 — Xác nhận bạn thuộc lớp mã nào?",
+        options=CLASS_OPTIONS,
+        index=default_lop_idx,
+        horizontal=True,
+        format_func=lambda x: f"Lớp mã {x}",
+        key="reg_ma_lop",
+    )
+
+    if is_test_user:
+        mode = st.radio(
+            "Bước 2 (Tài khoản test MSSV `1`) — Kiểu chọn nhóm:",
+            options=["Số thứ tự (tùy ý)", "Mã nhóm tự do"],
             horizontal=True,
-            format_func=lambda x: f"Lớp mã {x}",
+            key="reg_test_mode",
         )
+        if mode == "Số thứ tự (tùy ý)":
+            so_nhom = st.number_input(
+                "Nhập số thứ tự nhóm (tùy ý cho tài khoản test):",
+                min_value=1,
+                step=1,
+                value=1,
+                key="reg_so_nhom_test",
+            )
+            ma_nhom_preview = f"{ma_lop}{int(so_nhom):02d}"
+            nhom_label = f"Nhóm {int(so_nhom)}"
+        else:
+            custom_group = st.text_input(
+                "Nhập mã nhóm tùy ý (ví dụ: 0799, TEST, 06A):",
+                value=str(user.get("MaNhom", "") or f"{ma_lop}99"),
+                key="reg_custom_group",
+            ).strip().upper()
+            ma_nhom_preview = custom_group or f"{ma_lop}99"
+            nhom_label = f"Nhóm tùy ý `{ma_nhom_preview}`"
+    else:
         so_nhom = st.number_input(
-            "Bước 2 — Nhập số thứ tự nhóm trong lớp (ví dụ: 1, 2, ..., 10):",
+            f"Bước 2 — Nhập số thứ tự nhóm trong lớp (1–{MAX_GROUPS}):",
             min_value=1,
-            max_value=30,
+            max_value=MAX_GROUPS,
             step=1,
             value=1,
+            key="reg_so_nhom",
         )
-        ma_nhom_preview = f"{ma_lop}{int(so_nhom):02d}"
-        st.info(f"Mã nhóm chuẩn sẽ được lưu tự động: **`{ma_nhom_preview}`** (Nhóm {int(so_nhom)} của lớp mã {ma_lop})")
-        confirm = st.checkbox(f"Tôi xác nhận mình thuộc **Lớp mã {ma_lop}** và **Nhóm {int(so_nhom)} (`{ma_nhom_preview}`)**.")
-        if st.form_submit_button("Lưu thông tin nhóm", type="primary"):
-            if not confirm:
-                st.error("Vui lòng tích chọn ô xác nhận trước khi lưu.")
-            else:
-                update_student_group(user["MSSV"], ma_lop, ma_nhom_preview)
-                st.session_state["user"]["MaLop"] = ma_lop
-                st.session_state["user"]["MaNhom"] = ma_nhom_preview
-                st.success(f"Đã lưu thành công: Lớp {ma_lop} — Mã nhóm `{ma_nhom_preview}`!")
-                st.rerun()
+        so_nhom_int = max(1, min(MAX_GROUPS, int(so_nhom)))
+        ma_nhom_preview = f"{ma_lop}{so_nhom_int:02d}"
+        nhom_label = f"Nhóm {so_nhom_int}"
+
+    st.info(
+        f"Mã nhóm chuẩn sẽ được lưu tự động: **`{ma_nhom_preview}`** "
+        f"({nhom_label} của lớp mã {ma_lop})"
+    )
+
+    confirm = st.checkbox(
+        f"Tôi xác nhận mình thuộc **Lớp mã {ma_lop}** và **{nhom_label} (`{ma_nhom_preview}`)**.",
+        key="reg_confirm",
+    )
+
+    if st.button("Lưu thông tin nhóm", type="primary", key="reg_submit_btn"):
+        if not confirm:
+            st.error("Vui lòng tích chọn ô xác nhận trước khi lưu.")
+        elif not ma_nhom_preview:
+            st.error("Mã nhóm không được để trống.")
+        else:
+            update_student_group(mssv, ma_lop, ma_nhom_preview)
+            st.session_state["user"]["MaLop"] = ma_lop
+            st.session_state["user"]["MaNhom"] = ma_nhom_preview
+            st.success(f"Đã lưu thành công: Lớp {ma_lop} — Mã nhóm `{ma_nhom_preview}`!")
+            st.rerun()
 
 
 # ==============================================================================
