@@ -1,6 +1,7 @@
 import hashlib
 import io
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta
 
@@ -9,6 +10,7 @@ import pandas as pd
 import qrcode
 import streamlit as st
 from google.oauth2.service_account import Credentials
+from gspread.exceptions import APIError
 
 # ==============================================================================
 # CẤU HÌNH CƠ BẢN
@@ -53,6 +55,7 @@ SURVEY_WEEKLY_URL = "https://forms.gle/ekW8xgZT9onF2h7b9"
 ADMIN_USER = st.secrets.get("ADMIN_USER", "admin_tdtu")
 ADMIN_PASSWORD = st.secrets.get("ADMIN_PASSWORD", "se502045@2026")
 APP_BASE_URL = st.secrets.get("APP_BASE_URL", "").strip().rstrip("/")
+CACHE_TTL_SECONDS = int(st.secrets.get("SHEETS_CACHE_TTL", 30))
 
 
 def hash_password(pwd: str) -> str:
@@ -160,8 +163,37 @@ def _filter_admin_df(df: pd.DataFrame, lop_filter: str, mssv_query: str) -> pd.D
     return out
 
 
+def _rows_to_df(rows: list) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame()
+    headers = [str(h).strip() for h in rows[0]]
+    body = rows[1:]
+    if not body:
+        return pd.DataFrame(columns=headers)
+    normalized_rows = []
+    for r in body:
+        padded = list(r) + [""] * max(0, len(headers) - len(r))
+        normalized_rows.append(padded[: len(headers)])
+    df = pd.DataFrame(normalized_rows, columns=headers)
+    for col in ["ID", "MSSV", "MaLop", "MaNhom", "NhomDuocGopY", "SessionID"]:
+        if col in df.columns:
+            df[col] = _normalize_id_series(df, col)
+    return df
+
+
+def _call_with_retry(fn, retries: int = 3, base_delay: float = 1.5):
+    for attempt in range(retries):
+        try:
+            return fn()
+        except APIError as exc:
+            if "429" in str(exc) and attempt < retries - 1:
+                time.sleep(base_delay * (2 ** attempt))
+                continue
+            raise
+
+
 # ==============================================================================
-# KẾT NỐI GOOGLE SHEETS TRÊN DRIVE
+# KẾT NỐI GOOGLE SHEETS TRÊN DRIVE (CÓ CACHE TTL & BATCH READ)
 # ==============================================================================
 @st.cache_resource
 def get_gspread_client():
@@ -178,6 +210,48 @@ def get_spreadsheet():
     return get_gspread_client().open_by_key(st.secrets["SHEET_ID"])
 
 
+def invalidate_sheets_cache():
+    load_tab_rows_cached.clear()
+    load_tabs_batch_cached.clear()
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def load_tab_rows_cached(sheet_id: str, tab_name: str) -> list:
+    def _op():
+        ss = get_gspread_client().open_by_key(sheet_id)
+        ws = ss.worksheet(tab_name)
+        return ws.get_all_values()
+    return _call_with_retry(_op)
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
+def load_tabs_batch_cached(sheet_id: str, tab_names: tuple) -> dict:
+    """Đọc nhiều tab trong 1 request values_batch_get để tránh lỗi 429."""
+    ranges = [f"{name}!A:Z" for name in tab_names]
+
+    def _op():
+        ss = get_gspread_client().open_by_key(sheet_id)
+        resp = ss.values_batch_get(ranges)
+        value_ranges = resp.get("valueRanges", [])
+        result = {}
+        for idx, name in enumerate(tab_names):
+            vals = value_ranges[idx].get("values", []) if idx < len(value_ranges) else []
+            result[name] = vals
+        return result
+
+    return _call_with_retry(_op)
+
+
+def load_tab_df(tab_name: str) -> pd.DataFrame:
+    rows = load_tab_rows_cached(str(st.secrets["SHEET_ID"]), tab_name)
+    return _rows_to_df(rows)
+
+
+def load_tabs_batch(tab_names: list) -> dict:
+    raw_map = load_tabs_batch_cached(str(st.secrets["SHEET_ID"]), tuple(tab_names))
+    return {name: _rows_to_df(raw_map.get(name, [])) for name in tab_names}
+
+
 def ensure_worksheet(tab_name: str, headers: list):
     """Tự động tạo worksheet mới nếu chưa tồn tại trong Google Sheets."""
     ss = get_spreadsheet()
@@ -185,25 +259,15 @@ def ensure_worksheet(tab_name: str, headers: list):
         ws = ss.worksheet(tab_name)
     except gspread.WorksheetNotFound:
         ws = ss.add_worksheet(title=tab_name, rows=1000, cols=max(len(headers), 10))
-        ws.append_row(headers, value_input_option="USER_ENTERED")
+        _call_with_retry(lambda: ws.append_row(headers, value_input_option="USER_ENTERED"))
+        invalidate_sheets_cache()
     return ws
-
-
-def load_tab_df(tab_name: str) -> pd.DataFrame:
-    ws = get_spreadsheet().worksheet(tab_name)
-    records = ws.get_all_records()
-    if not records:
-        return pd.DataFrame(columns=ws.row_values(1))
-    df = pd.DataFrame(records)
-    for col in ["ID", "MSSV", "MaLop", "MaNhom", "NhomDuocGopY", "SessionID"]:
-        if col in df.columns:
-            df[col] = _normalize_id_series(df, col)
-    return df
 
 
 def append_row(tab_name: str, row_values: list):
     ws = get_spreadsheet().worksheet(tab_name)
-    ws.append_row(row_values, value_input_option="USER_ENTERED")
+    _call_with_retry(lambda: ws.append_row(row_values, value_input_option="USER_ENTERED"))
+    invalidate_sheets_cache()
 
 
 def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_col_index: dict) -> bool:
@@ -212,7 +276,7 @@ def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_
     CHỈ cho phép chỉnh sửa khi cả ID và MSSV đều khớp với tài khoản hiện tại.
     """
     ws = get_spreadsheet().worksheet(tab_name)
-    rows = ws.get_all_values()
+    rows = _call_with_retry(lambda: ws.get_all_values())
     if len(rows) <= 1:
         return False
 
@@ -234,6 +298,7 @@ def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_
                     ws.update_cell(row_idx, col_0 + 1, val)
             if updated_col > 0:
                 ws.update_cell(row_idx, updated_col, now_str())
+            invalidate_sheets_cache()
             return True
     return False
 
@@ -241,7 +306,7 @@ def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_
 def update_cell_by_id_admin(tab_name: str, record_id: str, updates_by_header: dict) -> bool:
     """Cập nhật bản ghi theo ID (dành cho Admin / Lớp trưởng theo phạm vi kiểm soát)."""
     ws = get_spreadsheet().worksheet(tab_name)
-    rows = ws.get_all_values()
+    rows = _call_with_retry(lambda: ws.get_all_values())
     if len(rows) <= 1:
         return False
 
@@ -258,6 +323,7 @@ def update_cell_by_id_admin(tab_name: str, record_id: str, updates_by_header: di
                     ws.update_cell(row_idx, headers.index(h_name) + 1, val)
             if "UpdatedAt" in headers:
                 ws.update_cell(row_idx, headers.index("UpdatedAt") + 1, now_str())
+            invalidate_sheets_cache()
             return True
     return False
 
@@ -272,6 +338,7 @@ def update_student_group(mssv: str, ma_lop: str, ma_nhom: str):
         ws.update_cell(row_idx, headers.index("MaLop") + 1, f"'{ma_lop}")
         ws.update_cell(row_idx, headers.index("MaNhom") + 1, f"'{ma_nhom}")
         ws.update_cell(row_idx, headers.index("UpdatedAt") + 1, now_str())
+        invalidate_sheets_cache()
 
 
 def update_student_password(mssv: str, new_pwd_hash: str):
@@ -283,10 +350,11 @@ def update_student_password(mssv: str, new_pwd_hash: str):
         headers = ws.row_values(1)
         ws.update_cell(row_idx, headers.index("PasswordHash") + 1, new_pwd_hash)
         ws.update_cell(row_idx, headers.index("UpdatedAt") + 1, now_str())
+        invalidate_sheets_cache()
 
 
 # ==============================================================================
-# KHỞI TẠO CÁC TAB MỚI CHO ĐIỂM DANH & ĐIỂM CỘNG
+# KHỞI TẠO CÁC TAB MỚI CHO ĐIỂM DANH & ĐIỂM CỘNG (CHỈ 1 LẦN / SESSION)
 # ==============================================================================
 DIEM_DANH_PHIEN_HEADERS = [
     "SessionID", "NgayHoc", "CaHoc", "MaLopGoiY",
@@ -305,10 +373,23 @@ DIEM_CONG_HEADERS = [
 ]
 
 
-def init_attendance_tabs():
-    ensure_worksheet("DiemDanh_Phien", DIEM_DANH_PHIEN_HEADERS)
-    ensure_worksheet("DiemDanh_Log", DIEM_DANH_LOG_HEADERS)
-    ensure_worksheet("DiemCong_Requests", DIEM_CONG_HEADERS)
+def init_attendance_tabs(force: bool = False):
+    if st.session_state.get("_att_tabs_ready") and not force:
+        return
+    try:
+        ss = get_spreadsheet()
+        existing_titles = {ws.title for ws in ss.worksheets()}
+        for tab_name, headers in [
+            ("DiemDanh_Phien", DIEM_DANH_PHIEN_HEADERS),
+            ("DiemDanh_Log", DIEM_DANH_LOG_HEADERS),
+            ("DiemCong_Requests", DIEM_CONG_HEADERS),
+        ]:
+            if tab_name not in existing_titles:
+                ws = ss.add_worksheet(title=tab_name, rows=1000, cols=max(len(headers), 10))
+                _call_with_retry(lambda ws=ws, h=headers: ws.append_row(h, value_input_option="USER_ENTERED"))
+        st.session_state["_att_tabs_ready"] = True
+    except APIError as exc:
+        st.warning(f"Tạm hoãn kiểm tra tab điểm danh do giới hạn quota (429): {exc}")
 
 
 def get_student_role(row: pd.Series) -> str:
@@ -336,11 +417,12 @@ def render_qr_checkin_page(session_id: str, token: str):
     init_attendance_tabs()
     st.title("📲 Điểm danh theo phiên — SE 502045")
 
-    df_phien = load_tab_df("DiemDanh_Phien")
+    tabs_data = load_tabs_batch(["DiemDanh_Phien", "Students", "DiemDanh_Log"])
+    df_phien = tabs_data["DiemDanh_Phien"]
     match = df_phien[
         (df_phien["SessionID"].astype(str).str.strip() == session_id.strip())
         & (df_phien["Token"].astype(str).str.strip() == token.strip())
-    ]
+    ] if not df_phien.empty else pd.DataFrame()
 
     if match.empty:
         st.error("Mã QR không hợp lệ hoặc không tồn tại phiên điểm danh này.")
@@ -386,18 +468,18 @@ def render_qr_checkin_page(session_id: str, token: str):
             elif not minh_chung:
                 st.warning("Vui lòng nhập minh chứng tham dự (link ảnh hoặc ghi chú).")
             else:
-                df_sv = load_tab_df("Students")
-                sv_row = df_sv[df_sv["MSSV"] == mssv_in]
+                df_sv = tabs_data["Students"]
+                sv_row = df_sv[df_sv["MSSV"] == mssv_in] if not df_sv.empty else pd.DataFrame()
                 if sv_row.empty:
                     st.error("Không tìm thấy MSSV trong danh sách lớp 06 / 07.")
                 else:
                     sv = sv_row.iloc[0]
-                    df_log = load_tab_df("DiemDanh_Log")
+                    df_log = tabs_data["DiemDanh_Log"]
                     dup = df_log[
                         (df_log["SessionID"].astype(str).str.strip() == session_id.strip())
                         & (df_log["MSSV"] == mssv_in)
                         & (df_log["TrangThai"].astype(str).str.upper().isin(["CO_MAT", "BU_CN"]))
-                    ]
+                    ] if not df_log.empty else pd.DataFrame()
                     if not dup.empty:
                         st.info(f"MSSV `{mssv_in}` đã điểm danh trong phiên này rồi.")
                     else:
@@ -452,7 +534,7 @@ def render_login():
                     st.warning("Vui lòng nhập đầy đủ MSSV và mật khẩu.")
                 else:
                     df_sv = load_tab_df("Students")
-                    match = df_sv[df_sv["MSSV"] == mssv]
+                    match = df_sv[df_sv["MSSV"] == mssv] if not df_sv.empty else pd.DataFrame()
                     if match.empty:
                         st.error("Không tìm thấy MSSV trong danh sách lớp 06 / 07.")
                     else:
@@ -589,6 +671,9 @@ def render_student_app():
         st.divider()
         render_survey_cards(compact=True)
         st.divider()
+        if st.button("🔄 Làm mới dữ liệu", use_container_width=True):
+            invalidate_sheets_cache()
+            st.rerun()
         with st.expander("🔑 Đổi mật khẩu"):
             np1 = st.text_input("Mật khẩu mới", type="password", key="np1")
             np2 = st.text_input("Nhập lại mật khẩu", type="password", key="np2")
@@ -610,14 +695,21 @@ def render_student_app():
     st.title("📘 Phiếu Hành động & Điểm danh — SE 502045")
     st.caption(
         f"SV: **{user['HoTen']}** (`{user['MSSV']}`) | Lớp: **`{user['MaLop']}`** | "
-        f"Nhóm: **`{user['MaNhom']}`**"
+        f"Nhóm: **`{user['MaNhom']}`** *(Cache {CACHE_TTL_SECONDS}s)*"
     )
 
-    df_p1 = load_tab_df("Phieu1_AI_Audit")
-    df_p2 = load_tab_df("Phieu2_KhaoSat")
-    df_p3 = load_tab_df("Phieu3_PhanBien")
-    df_att = load_tab_df("DiemDanh_Log")
-    df_bonus = load_tab_df("DiemCong_Requests")
+    tabs_data = load_tabs_batch([
+        "Phieu1_AI_Audit",
+        "Phieu2_KhaoSat",
+        "Phieu3_PhanBien",
+        "DiemDanh_Log",
+        "DiemCong_Requests",
+    ])
+    df_p1 = tabs_data["Phieu1_AI_Audit"]
+    df_p2 = tabs_data["Phieu2_KhaoSat"]
+    df_p3 = tabs_data["Phieu3_PhanBien"]
+    df_att = tabs_data["DiemDanh_Log"]
+    df_bonus = tabs_data["DiemCong_Requests"]
 
     my_p1 = df_p1[df_p1["MSSV"] == user["MSSV"]].copy() if not df_p1.empty else pd.DataFrame()
     my_p2 = df_p2[df_p2["MSSV"] == user["MSSV"]].copy() if not df_p2.empty else pd.DataFrame()
@@ -649,7 +741,6 @@ def render_student_app():
     ]
     t1, t2, t3, t_bonus, t4, t5 = st.tabs(tab_names)
 
-    # ------------------------------------------------------------------ PHIẾU 1
     with t1:
         st.subheader("Thêm mới Phiếu 1 — Nhật ký kiểm chứng AI")
         st.caption("Quy tắc **AI-Last Rule**: Tự ghi ý tưởng gốc trước khi hỏi AI.")
@@ -716,7 +807,6 @@ def render_student_app():
                         else:
                             st.error("Không có quyền chỉnh sửa hoặc không tìm thấy phiếu.")
 
-    # ------------------------------------------------------------------ PHIẾU 2
     with t2:
         st.subheader("Thêm mới Phiếu 2 — Khảo sát nhu cầu thực tế")
         st.caption("Nguyên tắc 3 KHÔNG: Không hỏi Có/Không • Không hỏi giả định • Không dùng thuật ngữ chuyên ngành.")
@@ -745,7 +835,6 @@ def render_student_app():
             show_p2 = [c for c in ["DoiTuongHoi", "NgayThucHien", "Q1_KhoKhan", "DoiChieuAI", "UpdatedAt"] if c in my_p2.columns]
             st.dataframe(my_p2[show_p2], use_container_width=True)
 
-    # ------------------------------------------------------------------ PHIẾU 3
     with t3:
         st.subheader("Thêm mới Phiếu 3 — Phản biện & phản hồi đồng đẳng")
         with st.form("form_p3", clear_on_submit=True):
@@ -780,7 +869,6 @@ def render_student_app():
             show_p3 = [c for c in ["Unit", "NhomDuocGopY", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"] if c in my_p3.columns]
             st.dataframe(my_p3[show_p3], use_container_width=True)
 
-    # ------------------------------------------------- ĐIỂM DANH & ĐIỂM CỘNG
     with t_bonus:
         st.subheader("📲 Lịch sử điểm danh của tôi")
         if my_att.empty:
@@ -821,7 +909,6 @@ def render_student_app():
             b_cols = [c for c in ["NgayHoc", "CaHoc", "LoaiDongGop", "SoDiem", "TrangThai", "GhiChuDuyet", "UpdatedAt"] if c in my_bonus.columns]
             st.dataframe(my_bonus[b_cols], use_container_width=True)
 
-        # PHÂN QUYỀN LỚP TRƯỞNG: Toàn quyền xem & quản lý request điểm cộng của LỚP MÌNH
         if is_monitor:
             st.divider()
             st.markdown(f"### 👑 Bảng quản lý Điểm cộng Lớp `{user['MaLop']}` *(Quyền Lớp trưởng)*")
@@ -897,7 +984,7 @@ def render_admin_app():
         render_survey_cards(compact=True)
         st.divider()
         if st.button("🔄 Tải lại dữ liệu Sheets", use_container_width=True):
-            st.cache_resource.clear()
+            invalidate_sheets_cache()
             st.rerun()
         if st.button("Đăng xuất", use_container_width=True):
             st.session_state["user"] = None
@@ -905,21 +992,30 @@ def render_admin_app():
             st.rerun()
 
     st.title("📊 Bảng điều khiển Giảng viên — SE 502045")
+    st.caption(f"Đọc gộp 1 batch/lần • Cache TTL: **{CACHE_TTL_SECONDS}s** (giảm lỗi 429)")
 
-    def safe_load(tab_name: str) -> pd.DataFrame:
-        try:
-            return load_tab_df(tab_name)
-        except Exception as exc:
-            st.warning(f"Không tải được tab `{tab_name}`: {exc}")
-            return pd.DataFrame()
+    all_tabs = [
+        "Students",
+        "Phieu1_AI_Audit",
+        "Phieu2_KhaoSat",
+        "Phieu3_PhanBien",
+        "DiemDanh_Phien",
+        "DiemDanh_Log",
+        "DiemCong_Requests",
+    ]
+    try:
+        tabs_data = load_tabs_batch(all_tabs)
+    except Exception as exc:
+        st.error(f"Không tải được dữ liệu batch từ Sheets: {exc}")
+        tabs_data = {name: pd.DataFrame() for name in all_tabs}
 
-    raw_sv = safe_load("Students")
-    raw_p1 = safe_load("Phieu1_AI_Audit")
-    raw_p2 = safe_load("Phieu2_KhaoSat")
-    raw_p3 = safe_load("Phieu3_PhanBien")
-    raw_phien = safe_load("DiemDanh_Phien")
-    raw_att = safe_load("DiemDanh_Log")
-    raw_bonus = safe_load("DiemCong_Requests")
+    raw_sv = tabs_data["Students"]
+    raw_p1 = tabs_data["Phieu1_AI_Audit"]
+    raw_p2 = tabs_data["Phieu2_KhaoSat"]
+    raw_p3 = tabs_data["Phieu3_PhanBien"]
+    raw_phien = tabs_data["DiemDanh_Phien"]
+    raw_att = tabs_data["DiemDanh_Log"]
+    raw_bonus = tabs_data["DiemCong_Requests"]
 
     detected_classes = sorted({c for c in _normalize_id_series(raw_sv, "MaLop").tolist() if c})
     class_options = ["Tất cả"] + (detected_classes or ["06", "07"])
@@ -965,7 +1061,6 @@ def render_admin_app():
             "text/csv",
         )
 
-    # --------------------------------- TAB ĐIỂM DANH QR & VẮNG REAL-TIME
     with t_att:
         st.subheader("1. Tạo phiên & Mã QR Điểm danh")
         with st.form("create_session_form"):
@@ -1011,6 +1106,7 @@ def render_admin_app():
                 st.write("")
                 st.write("")
                 if st.button("🔄 Refresh real-time", use_container_width=True):
+                    invalidate_sheets_cache()
                     st.rerun()
 
             cur_p = raw_phien[raw_phien["SessionID"] == sel_sid].iloc[0]
@@ -1044,7 +1140,6 @@ def render_admin_app():
                         update_cell_by_id_admin("DiemDanh_Phien", sel_sid, {"IsOpen": "FALSE"})
                         st.rerun()
 
-            # Tính danh sách CÓ MẶT & VẮNG real-time
             sess_logs = raw_att[raw_att["SessionID"] == sel_sid].copy() if not raw_att.empty else pd.DataFrame()
             present_set = set(
                 sess_logs[sess_logs["TrangThai"].astype(str).str.upper().isin(["CO_MAT", "BU_CN"])]["MSSV"].tolist()
@@ -1054,9 +1149,9 @@ def render_admin_app():
             if lop_filter != "Tất cả":
                 base_roster = base_roster[base_roster["MaLop"] == lop_filter]
 
-            absent_df = base_roster[~base_roster["MSSV"].isin(present_set)].copy()
-            absent_06 = absent_df[absent_df["MaLop"] == "06"]
-            absent_07 = absent_df[absent_df["MaLop"] == "07"]
+            absent_df = base_roster[~base_roster["MSSV"].isin(present_set)].copy() if not base_roster.empty else pd.DataFrame()
+            absent_06 = absent_df[absent_df["MaLop"] == "06"] if not absent_df.empty else pd.DataFrame()
+            absent_07 = absent_df[absent_df["MaLop"] == "07"] if not absent_df.empty else pd.DataFrame()
 
             st.markdown("#### Thống kê nhanh phiên đang chọn")
             k1, k2, k3, k4 = st.columns(4)
@@ -1072,18 +1167,18 @@ def render_admin_app():
             ])
             show_sv_cols = [c for c in ["MSSV", "HoTen", "MaLop", "MaNhom", "Email"] if c in absent_df.columns]
             with tab_v06:
-                st.dataframe(absent_06[show_sv_cols], use_container_width=True)
+                st.dataframe(absent_06[show_sv_cols] if not absent_06.empty else absent_06, use_container_width=True)
                 st.download_button(
                     "⬇️ Tải DS Vắng Lớp 06 (CSV)",
-                    absent_06[show_sv_cols].to_csv(index=False).encode("utf-8-sig"),
+                    (absent_06[show_sv_cols] if not absent_06.empty else absent_06).to_csv(index=False).encode("utf-8-sig"),
                     f"Vang_Lop06_{sel_sid}.csv",
                     "text/csv",
                 )
             with tab_v07:
-                st.dataframe(absent_07[show_sv_cols], use_container_width=True)
+                st.dataframe(absent_07[show_sv_cols] if not absent_07.empty else absent_07, use_container_width=True)
                 st.download_button(
                     "⬇️ Tải DS Vắng Lớp 07 (CSV)",
-                    absent_07[show_sv_cols].to_csv(index=False).encode("utf-8-sig"),
+                    (absent_07[show_sv_cols] if not absent_07.empty else absent_07).to_csv(index=False).encode("utf-8-sig"),
                     f"Vang_Lop07_{sel_sid}.csv",
                     "text/csv",
                 )
@@ -1133,7 +1228,6 @@ def render_admin_app():
                     else:
                         st.error("Không tìm thấy bản ghi để cập nhật.")
 
-    # --------------------------------- TAB ĐIỂM CỘNG (ADMIN)
     with t_bon:
         st.subheader("Tổng hợp Điểm cộng (Lớp 06 & 07)")
         if df_bonus_f.empty:
