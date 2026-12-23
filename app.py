@@ -1,7 +1,8 @@
 import hashlib
 import io
+import secrets
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import gspread
 import pandas as pd
@@ -13,12 +14,17 @@ from google.oauth2.service_account import Credentials
 # CẤU HÌNH CƠ BẢN
 # ==============================================================================
 st.set_page_config(
-    page_title="SE 502045 — Quản lý Phiếu Hành động",
+    page_title="SE 502045 — Quản lý Phiếu Hành động & Điểm danh",
     page_icon="📘",
     layout="wide",
 )
 
 CLASS_OPTIONS = ["06", "07"]
+SESSION_OPTIONS = [
+    "T6-K1 (Offline 08:00–10:00)",
+    "T6-K2 (Offline 10:00–12:00)",
+    "CN-K3 (Online 12:45–15:20)",
+]
 UNIT_OPTIONS = [
     "Unit 1 (Tuần 1-2: Giới thiệu & Quy trình phần mềm)",
     "Unit 2 (Tuần 3-4: Agile/Scrum & Kỹ thuật yêu cầu)",
@@ -27,8 +33,18 @@ UNIT_OPTIONS = [
     "Unit 5 (Tuần 11-12: Kiểm thử phần mềm)",
 ]
 
+BONUS_CATEGORIES = [
+    "Phát biểu xây dựng bài",
+    "Phản biện nhóm / Đặt câu hỏi hay",
+    "Hoàn thành AI-Audit nổi bật",
+    "Hỗ trợ điều phối / Kỹ thuật ca học",
+]
+
 MAX_GROUPS = 12
 TEST_MSSV = "1"
+
+# Mặc định phân quyền Lớp trưởng (có thể ghi đè bằng cột Role="monitor" trong tab Students)
+DEFAULT_MONITORS = {"52500072", "52500092"}
 
 # Link khảo sát chính thức
 SURVEY_COMPREHENSIVE_URL = "https://forms.gle/XghVDJ1wwiVZaMP86"
@@ -36,14 +52,19 @@ SURVEY_WEEKLY_URL = "https://forms.gle/ekW8xgZT9onF2h7b9"
 
 ADMIN_USER = st.secrets.get("ADMIN_USER", "admin_tdtu")
 ADMIN_PASSWORD = st.secrets.get("ADMIN_PASSWORD", "se502045@2026")
+APP_BASE_URL = st.secrets.get("APP_BASE_URL", "").strip().rstrip("/")
 
 
 def hash_password(pwd: str) -> str:
     return hashlib.sha256(pwd.strip().encode("utf-8")).hexdigest()
 
 
+def now_dt() -> datetime:
+    return datetime.now()
+
+
 def now_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return now_dt().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def make_qr_bytes(url: str) -> bytes:
@@ -157,13 +178,24 @@ def get_spreadsheet():
     return get_gspread_client().open_by_key(st.secrets["SHEET_ID"])
 
 
+def ensure_worksheet(tab_name: str, headers: list):
+    """Tự động tạo worksheet mới nếu chưa tồn tại trong Google Sheets."""
+    ss = get_spreadsheet()
+    try:
+        ws = ss.worksheet(tab_name)
+    except gspread.WorksheetNotFound:
+        ws = ss.add_worksheet(title=tab_name, rows=1000, cols=max(len(headers), 10))
+        ws.append_row(headers, value_input_option="USER_ENTERED")
+    return ws
+
+
 def load_tab_df(tab_name: str) -> pd.DataFrame:
     ws = get_spreadsheet().worksheet(tab_name)
     records = ws.get_all_records()
     if not records:
         return pd.DataFrame(columns=ws.row_values(1))
     df = pd.DataFrame(records)
-    for col in ["ID", "MSSV", "MaLop", "MaNhom", "NhomDuocGopY"]:
+    for col in ["ID", "MSSV", "MaLop", "MaNhom", "NhomDuocGopY", "SessionID"]:
         if col in df.columns:
             df[col] = _normalize_id_series(df, col)
     return df
@@ -177,8 +209,7 @@ def append_row(tab_name: str, row_values: list):
 def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_col_index: dict) -> bool:
     """
     Cập nhật dòng theo (ID + MSSV chủ sở hữu).
-    CHỈ cho phép chỉnh sửa khi cả ID ở cột 0 và MSSV ở cột 1 đều khớp với tài khoản hiện tại.
-    updates_by_col_index: dict {col_index_0_based: new_value}
+    CHỈ cho phép chỉnh sửa khi cả ID và MSSV đều khớp với tài khoản hiện tại.
     """
     ws = get_spreadsheet().worksheet(tab_name)
     rows = ws.get_all_values()
@@ -207,6 +238,30 @@ def update_row_by_id(tab_name: str, record_id: str, owner_mssv: str, updates_by_
     return False
 
 
+def update_cell_by_id_admin(tab_name: str, record_id: str, updates_by_header: dict) -> bool:
+    """Cập nhật bản ghi theo ID (dành cho Admin / Lớp trưởng theo phạm vi kiểm soát)."""
+    ws = get_spreadsheet().worksheet(tab_name)
+    rows = ws.get_all_values()
+    if len(rows) <= 1:
+        return False
+
+    headers = rows[0]
+    id_col = headers.index("ID") if "ID" in headers else (headers.index("SessionID") if "SessionID" in headers else 0)
+    target_id = str(record_id).strip().lstrip("'")
+
+    for row_idx in range(2, len(rows) + 1):
+        row = rows[row_idx - 1]
+        r_id = row[id_col].strip().lstrip("'") if id_col < len(row) else ""
+        if r_id == target_id:
+            for h_name, val in updates_by_header.items():
+                if h_name in headers:
+                    ws.update_cell(row_idx, headers.index(h_name) + 1, val)
+            if "UpdatedAt" in headers:
+                ws.update_cell(row_idx, headers.index("UpdatedAt") + 1, now_str())
+            return True
+    return False
+
+
 def update_student_group(mssv: str, ma_lop: str, ma_nhom: str):
     ws = get_spreadsheet().worksheet("Students")
     df = load_tab_df("Students")
@@ -231,6 +286,41 @@ def update_student_password(mssv: str, new_pwd_hash: str):
 
 
 # ==============================================================================
+# KHỞI TẠO CÁC TAB MỚI CHO ĐIỂM DANH & ĐIỂM CỘNG
+# ==============================================================================
+DIEM_DANH_PHIEN_HEADERS = [
+    "SessionID", "NgayHoc", "CaHoc", "MaLopGoiY",
+    "Token", "ExpiresAt", "IsOpen", "GhiChu", "CreatedAt",
+]
+DIEM_DANH_LOG_HEADERS = [
+    "ID", "MSSV", "HoTen", "MaLop", "MaNhom",
+    "SessionID", "NgayHoc", "CaHoc",
+    "TrangThai", "MinhChungUrl", "MakeupRefDate", "GhiChu",
+    "UpdatedBy", "UpdatedAt",
+]
+DIEM_CONG_HEADERS = [
+    "ID", "MSSV", "HoTen", "MaLop", "MaNhom",
+    "NgayHoc", "CaHoc", "LoaiDongGop", "NoiDung", "MinhChung",
+    "SoDiem", "TrangThai", "GhiChuDuyet", "UpdatedBy", "UpdatedAt",
+]
+
+
+def init_attendance_tabs():
+    ensure_worksheet("DiemDanh_Phien", DIEM_DANH_PHIEN_HEADERS)
+    ensure_worksheet("DiemDanh_Log", DIEM_DANH_LOG_HEADERS)
+    ensure_worksheet("DiemCong_Requests", DIEM_CONG_HEADERS)
+
+
+def get_student_role(row: pd.Series) -> str:
+    raw_role = str(row.get("Role", "")).strip().lower()
+    if raw_role in {"monitor", "loptruong", "lt"}:
+        return "monitor"
+    if str(row.get("MSSV", "")).strip() in DEFAULT_MONITORS:
+        return "monitor"
+    return "student"
+
+
+# ==============================================================================
 # SESSION
 # ==============================================================================
 if "user" not in st.session_state:
@@ -240,13 +330,111 @@ if "is_admin" not in st.session_state:
 
 
 # ==============================================================================
+# FORM TỰ ĐIỂM DANH QUA QR CODE (QUERY PARAMS: ?checkin=...&token=...)
+# ==============================================================================
+def render_qr_checkin_page(session_id: str, token: str):
+    init_attendance_tabs()
+    st.title("📲 Điểm danh theo phiên — SE 502045")
+
+    df_phien = load_tab_df("DiemDanh_Phien")
+    match = df_phien[
+        (df_phien["SessionID"].astype(str).str.strip() == session_id.strip())
+        & (df_phien["Token"].astype(str).str.strip() == token.strip())
+    ]
+
+    if match.empty:
+        st.error("Mã QR không hợp lệ hoặc không tồn tại phiên điểm danh này.")
+        if st.button("← Quay về trang đăng nhập"):
+            st.query_params.clear()
+            st.rerun()
+        return
+
+    phien = match.iloc[0]
+    is_open = str(phien.get("IsOpen", "")).strip().upper() == "TRUE"
+    exp_str = str(phien.get("ExpiresAt", "")).strip()
+    is_expired = False
+    if exp_str:
+        try:
+            is_expired = now_dt() > datetime.strptime(exp_str, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            is_expired = False
+
+    st.info(
+        f"**Phiên:** `{phien['SessionID']}` | **Ngày:** `{phien['NgayHoc']}` | "
+        f"**Ca:** `{phien['CaHoc']}` | **Hạn:** `{exp_str or 'Không giới hạn'}`"
+    )
+
+    if not is_open or is_expired:
+        st.warning("⛔ Phiên điểm danh này đã đóng hoặc đã hết thời hạn.")
+        if st.button("← Quay về trang đăng nhập"):
+            st.query_params.clear()
+            st.rerun()
+        return
+
+    with st.form("qr_checkin_form", clear_on_submit=True):
+        mssv_in = st.text_input("Mã số sinh viên (MSSV)", placeholder="Ví dụ: 52500028").strip()
+        minh_chung = st.text_input(
+            "Minh chứng (link ảnh selfie cụm bàn / ảnh Breakout Room / ghi chú vị trí ngồi)",
+            placeholder="Dán link Google Drive/ảnh hoặc ghi chú xác nhận tại lớp",
+        ).strip()
+        ghi_chu = st.text_input("Ghi chú thêm (nếu đi chéo ca)", placeholder="Không bắt buộc").strip()
+        submitted = st.form_submit_button("✅ Xác nhận Điểm danh", type="primary")
+
+        if submitted:
+            if not mssv_in:
+                st.warning("Vui lòng nhập MSSV.")
+            elif not minh_chung:
+                st.warning("Vui lòng nhập minh chứng tham dự (link ảnh hoặc ghi chú).")
+            else:
+                df_sv = load_tab_df("Students")
+                sv_row = df_sv[df_sv["MSSV"] == mssv_in]
+                if sv_row.empty:
+                    st.error("Không tìm thấy MSSV trong danh sách lớp 06 / 07.")
+                else:
+                    sv = sv_row.iloc[0]
+                    df_log = load_tab_df("DiemDanh_Log")
+                    dup = df_log[
+                        (df_log["SessionID"].astype(str).str.strip() == session_id.strip())
+                        & (df_log["MSSV"] == mssv_in)
+                        & (df_log["TrangThai"].astype(str).str.upper().isin(["CO_MAT", "BU_CN"]))
+                    ]
+                    if not dup.empty:
+                        st.info(f"MSSV `{mssv_in}` đã điểm danh trong phiên này rồi.")
+                    else:
+                        append_row("DiemDanh_Log", [
+                            str(uuid.uuid4())[:8],
+                            mssv_in,
+                            sv.get("HoTen", ""),
+                            f"'{str(sv.get('MaLop', '')).strip()}",
+                            f"'{str(sv.get('MaNhom', '')).strip()}",
+                            session_id,
+                            str(phien.get("NgayHoc", "")),
+                            str(phien.get("CaHoc", "")),
+                            "CO_MAT",
+                            minh_chung,
+                            "",
+                            ghi_chu,
+                            "SELF_QR",
+                            now_str(),
+                        ])
+                        st.success(
+                            f"🎉 Điểm danh thành công: **{sv.get('HoTen', '')}** "
+                            f"(`{mssv_in}` — Lớp `{sv.get('MaLop', '')}`)."
+                        )
+
+    if st.button("← Quay về trang đăng nhập"):
+        st.query_params.clear()
+        st.rerun()
+
+
+# ==============================================================================
 # ĐĂNG NHẬP
 # ==============================================================================
 def render_login():
-    st.title("📘 SE 502045 — Quản lý Phiếu Hành động")
+    st.title("📘 SE 502045 — Quản lý Phiếu Hành động & Điểm danh")
     st.caption(
-        "Hệ thống lưu trữ & quản lý Phiếu 1 (AI-Audit Log), "
-        "Phiếu 2 (Khảo sát thực tế) và Phiếu 3 (Phản biện đồng đẳng theo chặng)"
+        "Hệ thống lưu trữ & quản lý Phiếu 1 (AI-Audit Log), Phiếu 2 (Khảo sát thực tế), "
+        "Phiếu 3 (Phản biện đồng đẳng), Điểm danh QR theo phiên & Điểm cộng"
     )
 
     tab_sv, tab_admin, tab_ks = st.tabs([
@@ -277,6 +465,7 @@ def render_login():
                                 "Email": row.get("Email", ""),
                                 "MaLop": str(row.get("MaLop", "")).strip(),
                                 "MaNhom": str(row.get("MaNhom", "")).strip(),
+                                "Role": get_student_role(row),
                             }
                             st.session_state["is_admin"] = False
                             st.rerun()
@@ -290,7 +479,7 @@ def render_login():
             if st.form_submit_button("Đăng nhập Admin"):
                 if a_user == ADMIN_USER and a_pwd == ADMIN_PASSWORD:
                     st.session_state["is_admin"] = True
-                    st.session_state["user"] = {"HoTen": "Giảng viên", "MSSV": "ADMIN"}
+                    st.session_state["user"] = {"HoTen": "Giảng viên", "MSSV": "ADMIN", "Role": "admin"}
                     st.rerun()
                 else:
                     st.error("Sai tài khoản hoặc mật khẩu Admin.")
@@ -383,12 +572,17 @@ def render_group_registration(user: dict):
 
 
 # ==============================================================================
-# GIAO DIỆN SINH VIÊN
+# GIAO DIỆN SINH VIÊN (& LỚP TRƯỞNG PHỤ TRÁCH ĐIỂM CỘNG)
 # ==============================================================================
 def render_student_app():
+    init_attendance_tabs()
     user = st.session_state["user"]
+    is_monitor = user.get("Role", "student") == "monitor"
+
     with st.sidebar:
+        role_badge = "⭐ Lớp trưởng" if is_monitor else "Sinh viên"
         st.markdown(f"### 👤 {user['HoTen']}")
+        st.caption(f"Vai trò: **{role_badge}**")
         st.write(f"**MSSV:** `{user['MSSV']}`")
         st.write(f"**Lớp:** `{user['MaLop'] or 'Chưa xác nhận'}`")
         st.write(f"**Mã nhóm:** `{user['MaNhom'] or 'Chưa đăng ký'}`")
@@ -413,18 +607,24 @@ def render_student_app():
         render_group_registration(user)
         return
 
-    st.title("📘 Phiếu Hành động Cá nhân — SE 502045")
-    st.caption(f"SV: **{user['HoTen']}** (`{user['MSSV']}`) | Lớp: **`{user['MaLop']}`** | Nhóm: **`{user['MaNhom']}`**")
+    st.title("📘 Phiếu Hành động & Điểm danh — SE 502045")
+    st.caption(
+        f"SV: **{user['HoTen']}** (`{user['MSSV']}`) | Lớp: **`{user['MaLop']}`** | "
+        f"Nhóm: **`{user['MaNhom']}`**"
+    )
 
     df_p1 = load_tab_df("Phieu1_AI_Audit")
     df_p2 = load_tab_df("Phieu2_KhaoSat")
     df_p3 = load_tab_df("Phieu3_PhanBien")
+    df_att = load_tab_df("DiemDanh_Log")
+    df_bonus = load_tab_df("DiemCong_Requests")
 
     my_p1 = df_p1[df_p1["MSSV"] == user["MSSV"]].copy() if not df_p1.empty else pd.DataFrame()
     my_p2 = df_p2[df_p2["MSSV"] == user["MSSV"]].copy() if not df_p2.empty else pd.DataFrame()
     my_p3 = df_p3[df_p3["MSSV"] == user["MSSV"]].copy() if not df_p3.empty else pd.DataFrame()
+    my_att = df_att[df_att["MSSV"] == user["MSSV"]].copy() if not df_att.empty else pd.DataFrame()
+    my_bonus = df_bonus[df_bonus["MSSV"] == user["MSSV"]].copy() if not df_bonus.empty else pd.DataFrame()
 
-    # Lọc các Phiếu 3 góp ý gửi ĐẾN nhóm hiện tại của sinh viên (chỉ xem, không sửa)
     my_group_code = str(user.get("MaNhom", "")).strip().upper()
     if not df_p3.empty and "NhomDuocGopY" in df_p3.columns and my_group_code:
         target_series = df_p3["NhomDuocGopY"].astype(str).str.strip().str.lstrip("'").str.upper()
@@ -432,34 +632,27 @@ def render_student_app():
     else:
         p3_received = pd.DataFrame()
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Phiếu 1 (AI-Audit Log)", len(my_p1))
-    c2.metric("Phiếu 2 (Khảo sát thực tế)", len(my_p2))
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Phiếu 1", len(my_p1))
+    c2.metric("Phiếu 2", len(my_p2))
     c3.metric("Phiếu 3 đã gửi", len(my_p3))
-    c4.metric(f"Nhận xét gửi đến {my_group_code}", len(p3_received))
+    c4.metric("Lượt điểm danh", len(my_att))
+    c5.metric("Request điểm cộng", len(my_bonus))
 
-    t1, t2, t3, t4, t5 = st.tabs([
+    tab_names = [
         "📝 Phiếu 1: AI-Audit Log",
         "🎤 Phiếu 2: Khảo sát thực tế",
         "🤝 Phiếu 3: Phản biện chặng",
+        "📲 Điểm danh & Điểm cộng",
         "📋 Khảo sát & QR Code",
         "⚙️ Cập nhật nhóm",
-    ])
+    ]
+    t1, t2, t3, t_bonus, t4, t5 = st.tabs(tab_names)
 
     # ------------------------------------------------------------------ PHIẾU 1
     with t1:
         st.subheader("Thêm mới Phiếu 1 — Nhật ký kiểm chứng AI")
         st.caption("Quy tắc **AI-Last Rule**: Tự ghi ý tưởng gốc trước khi hỏi AI.")
-        with st.expander("👀 Xem mẫu Phiếu 1 đạt chuẩn (Unit 2)"):
-            st.markdown(
-                """
-                - **Tên bài tập / Chức năng:** Viết User Story cho chức năng đặt lịch khám/đăng ký dịch vụ.
-                - **1. Ý tưởng gốc (Trước khi hỏi AI):** Người dùng chọn ngày/giờ trống, nhập SĐT và nhận mã xác nhận. Nếu trùng lịch thì báo lỗi để chọn lại giờ khác.
-                - **2. Prompt & Tóm tắt đầu ra của AI:** *"Hãy viết 3 User Story cho chức năng đặt lịch."* → AI trả về 3 câu chung chung (đăng ký, xem lịch, hủy lịch), thiếu Acceptance Criteria về trùng giờ hoặc giới hạn hủy.
-                - **3. Điểm AI sai / thiếu thực tế:** Bỏ sót ràng buộc **không cho hủy sát giờ** (dưới 2 giờ) và chưa xử lý 2 người bấm chọn cùng một khung giờ cùng lúc.
-                - **4. Quyết định cuối & Lý do:** Giữ khung User Story của AI nhưng bổ sung 2 Acceptance Criteria: khóa slot 5 phút khi đang thao tác và chặn hủy nếu còn dưới 2 giờ.
-                """
-            )
         with st.form("form_p1", clear_on_submit=True):
             u = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p1u")
             task = st.text_input("Tên bài tập / Chức năng phụ trách")
@@ -484,7 +677,6 @@ def render_student_app():
             show_p1 = [c for c in ["Unit", "TenBaiTap", "YTuongGoc", "DiemAISai", "QuyetDinhCuoi", "UpdatedAt"] if c in my_p1.columns]
             st.dataframe(my_p1[show_p1], use_container_width=True)
 
-            # Chỉ cho phép chỉnh sửa các phiếu do chính MSSV hiện tại tạo ra
             id_col_name = my_p1.columns[0]
             with st.expander("✏️ Chỉnh sửa Phiếu 1 của tôi"):
                 p1_ids = my_p1[id_col_name].astype(str).tolist()
@@ -497,7 +689,6 @@ def render_student_app():
                     key="edit_p1_sel",
                 )
                 cur1 = my_p1[my_p1[id_col_name].astype(str) == sel_p1_id].iloc[0]
-                cols1 = list(my_p1.columns)
                 with st.form("form_edit_p1"):
                     e_u1 = st.selectbox(
                         "Unit / Chặng",
@@ -515,12 +706,8 @@ def render_student_app():
                             sel_p1_id,
                             user["MSSV"],
                             {
-                                5: e_u1,
-                                6: e_task.strip(),
-                                7: e_orig.strip(),
-                                8: e_pr.strip(),
-                                9: e_err.strip(),
-                                10: e_dec.strip(),
+                                5: e_u1, 6: e_task.strip(), 7: e_orig.strip(),
+                                8: e_pr.strip(), 9: e_err.strip(), 10: e_dec.strip(),
                             },
                         )
                         if ok:
@@ -529,28 +716,10 @@ def render_student_app():
                         else:
                             st.error("Không có quyền chỉnh sửa hoặc không tìm thấy phiếu.")
 
-            st.download_button(
-                "⬇️ Tải Phiếu 1 của tôi (CSV gửi nhóm trưởng)",
-                my_p1.to_csv(index=False).encode("utf-8-sig"),
-                f"Phieu1_{user['MSSV']}_{user['MaNhom']}.csv",
-                "text/csv",
-            )
-
     # ------------------------------------------------------------------ PHIẾU 2
     with t2:
         st.subheader("Thêm mới Phiếu 2 — Khảo sát nhu cầu thực tế")
         st.caption("Nguyên tắc 3 KHÔNG: Không hỏi Có/Không • Không hỏi giả định • Không dùng thuật ngữ chuyên ngành.")
-        with st.expander("👀 Xem mẫu Phiếu 2 đạt chuẩn"):
-            st.markdown(
-                """
-                - **Đối tượng được hỏi:** Nhân viên lễ tân / trực quầy tiếp nhận.
-                - **Q1 (Rắc rối mất thời gian):** Khách gọi hỏi giờ trống liên tục rồi đổi giờ phút chót, phải gạch xóa sổ tay và nhắn lại bộ phận phụ trách nên dễ sót.
-                - **Q2 (Cách xử lý hiện tại):** Ghi tạm ra sổ giấy rồi cuối buổi mới nhập lại Excel chung.
-                - **Q3 (Bất tiện nhất):** Không biết ngay ai vừa đổi lịch nếu người trực ca trước chưa kịp cập nhật Excel.
-                - **Q4 (Kết quả mong muốn):** Nhìn thấy ngay lịch trống theo ca trong ngày và có nút dời lịch tự báo cho người liên quan.
-                - **Đối chiếu Anti-AI:** AI dự đoán người dùng ưu tiên *"chatbot tự động 24/7"*, nhưng người dùng thật cần **màn hình lịch đồng bộ theo ca để tránh trùng/sót** trước khi nghĩ đến chatbot.
-                """
-            )
         with st.form("form_p2", clear_on_submit=True):
             role = st.text_input("Đối tượng được hỏi (vai trò)")
             dt = st.date_input("Ngày thực hiện")
@@ -576,67 +745,9 @@ def render_student_app():
             show_p2 = [c for c in ["DoiTuongHoi", "NgayThucHien", "Q1_KhoKhan", "DoiChieuAI", "UpdatedAt"] if c in my_p2.columns]
             st.dataframe(my_p2[show_p2], use_container_width=True)
 
-            # Chỉ cho phép chỉnh sửa các phiếu do chính MSSV hiện tại tạo ra
-            id_col_name = my_p2.columns[0]
-            with st.expander("✏️ Chỉnh sửa Phiếu 2 của tôi"):
-                p2_ids = my_p2[id_col_name].astype(str).tolist()
-                sel_p2_id = st.selectbox(
-                    "Chọn Phiếu 2 cần sửa",
-                    options=p2_ids,
-                    format_func=lambda rid: (
-                        f"{rid} — {my_p2.loc[my_p2[id_col_name].astype(str) == rid, my_p2.columns[5]].iloc[0]}"
-                    ),
-                    key="edit_p2_sel",
-                )
-                cur2 = my_p2[my_p2[id_col_name].astype(str) == sel_p2_id].iloc[0]
-                with st.form("form_edit_p2"):
-                    e_role = st.text_input("Đối tượng được hỏi (vai trò)", value=str(cur2.iloc[5]))
-                    e_dt = st.text_input("Ngày thực hiện (YYYY-MM-DD)", value=str(cur2.iloc[6]))
-                    e_q1 = st.text_area("Q1. Gần đây, khâu nào mất nhiều thời gian hoặc hay gặp rắc rối nhất?", value=str(cur2.iloc[7]))
-                    e_q2 = st.text_area("Q2. Hiện tại anh/chị đang giải quyết vấn đề đó bằng cách nào?", value=str(cur2.iloc[8]))
-                    e_q3 = st.text_area("Q3. Điều gì ở cách làm hiện tại khiến anh/chị thấy bất tiện nhất?", value=str(cur2.iloc[9]))
-                    e_q4 = st.text_area("Q4. Nếu có công cụ hỗ trợ, kết quả nào thực sự giúp anh/chị nhẹ việc hơn?", value=str(cur2.iloc[10]))
-                    e_diff = st.text_area("Đối chiếu Anti-AI", value=str(cur2.iloc[11]))
-                    if st.form_submit_button("Lưu chỉnh sửa Phiếu 2", type="primary"):
-                        ok = update_row_by_id(
-                            "Phieu2_KhaoSat",
-                            sel_p2_id,
-                            user["MSSV"],
-                            {
-                                5: e_role.strip(),
-                                6: e_dt.strip(),
-                                7: e_q1.strip(),
-                                8: e_q2.strip(),
-                                9: e_q3.strip(),
-                                10: e_q4.strip(),
-                                11: e_diff.strip(),
-                            },
-                        )
-                        if ok:
-                            st.success("Đã cập nhật Phiếu 2 của bạn!")
-                            st.rerun()
-                        else:
-                            st.error("Không có quyền chỉnh sửa hoặc không tìm thấy phiếu.")
-
-            st.download_button(
-                "⬇️ Tải Phiếu 2 của tôi (CSV gửi nhóm trưởng)",
-                my_p2.to_csv(index=False).encode("utf-8-sig"),
-                f"Phieu2_{user['MSSV']}_{user['MaNhom']}.csv",
-                "text/csv",
-            )
-
     # ------------------------------------------------------------------ PHIẾU 3
     with t3:
         st.subheader("Thêm mới Phiếu 3 — Phản biện & phản hồi đồng đẳng")
-        with st.expander("👀 Xem mẫu Phiếu 3 đạt chuẩn (Unit 3)"):
-            st.markdown(
-                """
-                - **Mã nhóm được góp ý:** `0603`
-                - **1. Điểm mạnh (Strength):** Sơ đồ Use Case tách rõ 3 vai trò (Khách, Nhân viên, Quản trị) và luồng đặt lịch có ghi chú ràng buộc trạng thái rõ ràng.
-                - **2. Lỗ hổng / nghi ngờ AI sao chép (Gap):** Biểu đồ Sequence thanh toán thiếu nhánh xử lý lỗi/timeout; tên một số lớp (`PaymentGatewayAdapter`, `AsyncEventDispatcher`) khá hàn lâm, có thể lấy nguyên mẫu AI mà chưa gắn với phạm vi bài tập.
-                - **3. Hành động đề xuất sửa tuần tới:** Bổ sung nhánh `alt` (Thành công / Thất bại) cho Sequence thanh toán và bỏ các lớp trung gian chưa dùng đến.
-                                """
-            )
         with st.form("form_p3", clear_on_submit=True):
             u3 = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p3u")
             target = st.text_input("Mã nhóm được góp ý (ví dụ: 0703 hoặc 0602)")
@@ -661,77 +772,113 @@ def render_student_app():
         if p3_received.empty:
             st.info(f"Hiện chưa có phiếu phản biện nào gửi đến mã nhóm `{my_group_code}`.")
         else:
-            rec_cols = [
-                c for c in ["Unit", "MaNhom", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"]
-                if c in p3_received.columns
-            ]
-            st.dataframe(
-                p3_received[rec_cols].rename(columns={"MaNhom": "TuNhom"}),
-                use_container_width=True,
-            )
-            st.download_button(
-                f"⬇️ Tải nhận xét gửi đến nhóm {my_group_code} (CSV)",
-                p3_received[rec_cols].rename(columns={"MaNhom": "TuNhom"}).to_csv(index=False).encode("utf-8-sig"),
-                f"Phieu3_NhanDuoc_{my_group_code}.csv",
-                "text/csv",
-                key="dl_p3_received",
-            )
+            rec_cols = [c for c in ["Unit", "MaNhom", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"] if c in p3_received.columns]
+            st.dataframe(p3_received[rec_cols].rename(columns={"MaNhom": "TuNhom"}), use_container_width=True)
 
         if not my_p3.empty:
             st.markdown("#### 📤 Lịch sử Phiếu 3 của tôi (đã gửi đi)")
             show_p3 = [c for c in ["Unit", "NhomDuocGopY", "DiemManh", "LoHongLogic", "DeXuatSua", "UpdatedAt"] if c in my_p3.columns]
             st.dataframe(my_p3[show_p3], use_container_width=True)
 
-            # Chỉ cho phép chỉnh sửa các phiếu 3 do chính MSSV hiện tại tạo ra
-            id_col_name = my_p3.columns[0]
-            with st.expander("✏️ Chỉnh sửa Phiếu 3 tôi đã gửi"):
-                p3_ids = my_p3[id_col_name].astype(str).tolist()
-                sel_p3_id = st.selectbox(
-                    "Chọn Phiếu 3 cần sửa",
-                    options=p3_ids,
-                    format_func=lambda rid: (
-                        f"{rid} → nhóm {my_p3.loc[my_p3[id_col_name].astype(str) == rid, my_p3.columns[6]].iloc[0]}"
-                    ),
-                    key="edit_p3_sel",
-                )
-                cur3 = my_p3[my_p3[id_col_name].astype(str) == sel_p3_id].iloc[0]
-                with st.form("form_edit_p3"):
-                    e_u3 = st.selectbox(
-                        "Unit / Chặng",
-                        UNIT_OPTIONS,
-                        index=UNIT_OPTIONS.index(cur3.iloc[5]) if cur3.iloc[5] in UNIT_OPTIONS else 0,
-                    )
-                    e_target = st.text_input("Mã nhóm được góp ý", value=str(cur3.iloc[6]))
-                    e_s1 = st.text_area("1. Điểm mạnh nhất tôi thấy (Strength)", value=str(cur3.iloc[7]))
-                    e_s2 = st.text_area("2. Lỗ hổng logic / nghi ngờ AI sao chép (Gap)", value=str(cur3.iloc[8]))
-                    e_s3 = st.text_area("3. Hành động / câu hỏi đề xuất sửa ngay tuần tới", value=str(cur3.iloc[9]))
-                    if st.form_submit_button("Lưu chỉnh sửa Phiếu 3", type="primary"):
-                        clean_t = e_target.strip().upper().lstrip("'")
-                        ok = update_row_by_id(
-                            "Phieu3_PhanBien",
-                            sel_p3_id,
-                            user["MSSV"],
-                            {
-                                5: e_u3,
-                                6: f"'{clean_t}",
-                                7: e_s1.strip(),
-                                8: e_s2.strip(),
-                                9: e_s3.strip(),
-                            },
-                        )
-                        if ok:
-                            st.success(f"Đã cập nhật Phiếu 3 gửi đến nhóm `{clean_t}`!")
-                            st.rerun()
-                        else:
-                            st.error("Không có quyền chỉnh sửa hoặc không tìm thấy phiếu.")
+    # ------------------------------------------------- ĐIỂM DANH & ĐIỂM CỘNG
+    with t_bonus:
+        st.subheader("📲 Lịch sử điểm danh của tôi")
+        if my_att.empty:
+            st.info("Bạn chưa có lượt điểm danh nào. Hãy quét mã QR giảng viên cung cấp trong giờ học.")
+        else:
+            att_cols = [c for c in ["NgayHoc", "CaHoc", "TrangThai", "MakeupRefDate", "MinhChungUrl", "UpdatedAt"] if c in my_att.columns]
+            st.dataframe(my_att[att_cols], use_container_width=True)
 
-            st.download_button(
-                "⬇️ Tải Phiếu 3 của tôi (CSV gửi nhóm trưởng)",
-                my_p3.to_csv(index=False).encode("utf-8-sig"),
-                f"Phieu3_{user['MSSV']}_{user['MaNhom']}.csv",
-                "text/csv",
-                key="dl_p3_sent",
+        st.divider()
+        st.subheader("⭐ Tự khai báo điểm cộng (Tự report kèm minh chứng)")
+        with st.form("form_bonus", clear_on_submit=True):
+            b_col1, b_col2 = st.columns(2)
+            with b_col1:
+                b_date = st.date_input("Ngày học phát sinh điểm cộng", key="b_date")
+                b_ca = st.selectbox("Ca học", SESSION_OPTIONS, key="b_ca")
+            with b_col2:
+                b_type = st.selectbox("Loại đóng góp", BONUS_CATEGORIES, key="b_type")
+                b_pts = st.number_input("Điểm đề xuất", min_value=0.25, max_value=2.0, step=0.25, value=0.5, key="b_pts")
+            b_content = st.text_area("Nội dung tóm tắt (1–2 câu đóng góp cụ thể)", key="b_content")
+            b_proof = st.text_input("Minh chứng (link ảnh/docs phiếu nhóm hoặc ghi chú xác nhận)", key="b_proof")
+            if st.form_submit_button("Gửi request điểm cộng", type="primary"):
+                if not b_content.strip() or not b_proof.strip():
+                    st.warning("Vui lòng nhập đầy đủ Nội dung đóng góp và Minh chứng.")
+                else:
+                    append_row("DiemCong_Requests", [
+                        str(uuid.uuid4())[:8], user["MSSV"], user["HoTen"],
+                        f"'{user['MaLop']}", f"'{user['MaNhom']}",
+                        str(b_date), b_ca, b_type, b_content.strip(), b_proof.strip(),
+                        b_pts, "CHO_LOP_TRUONG", "", user["MSSV"], now_str(),
+                    ])
+                    st.success("Đã gửi request điểm cộng!")
+                    st.rerun()
+
+        st.markdown("#### Lịch sử điểm cộng của tôi")
+        if my_bonus.empty:
+            st.info("Bạn chưa gửi request điểm cộng nào.")
+        else:
+            b_cols = [c for c in ["NgayHoc", "CaHoc", "LoaiDongGop", "SoDiem", "TrangThai", "GhiChuDuyet", "UpdatedAt"] if c in my_bonus.columns]
+            st.dataframe(my_bonus[b_cols], use_container_width=True)
+
+        # PHÂN QUYỀN LỚP TRƯỞNG: Toàn quyền xem & quản lý request điểm cộng của LỚP MÌNH
+        if is_monitor:
+            st.divider()
+            st.markdown(f"### 👑 Bảng quản lý Điểm cộng Lớp `{user['MaLop']}` *(Quyền Lớp trưởng)*")
+            st.caption(
+                "Bạn có quyền xem và cập nhật trạng thái tất cả request điểm cộng của sinh viên thuộc "
+                f"**Lớp {user['MaLop']}**. Bạn không chỉnh sửa dữ liệu điểm danh."
             )
+            class_bonus = df_bonus[df_bonus["MaLop"] == user["MaLop"]].copy() if not df_bonus.empty else pd.DataFrame()
+            if class_bonus.empty:
+                st.info(f"Hiện chưa có request điểm cộng nào từ sinh viên lớp `{user['MaLop']}`.")
+            else:
+                st.dataframe(class_bonus, use_container_width=True)
+                with st.expander("✏️ Cập nhật / Duyệt request điểm cộng của lớp"):
+                    req_ids = class_bonus["ID"].astype(str).tolist()
+                    sel_req = st.selectbox("Chọn mã request (ID)", req_ids, key="mon_sel_req")
+                    cur_r = class_bonus[class_bonus["ID"].astype(str) == sel_req].iloc[0]
+                    with st.form("mon_update_bonus"):
+                        st.write(f"**SV:** {cur_r.get('HoTen', '')} (`{cur_r.get('MSSV', '')}`) — **{cur_r.get('LoaiDongGop', '')}**")
+                        st.write(f"**Nội dung:** {cur_r.get('NoiDung', '')}")
+                        st.write(f"**Minh chứng:** {cur_r.get('MinhChung', '')}")
+                        new_status = st.selectbox(
+                            "Trạng thái",
+                            ["DA_GHI_NHAN", "CAN_KIEM_TRA", "TU_CHOI"],
+                            key="mon_new_status",
+                        )
+                        new_pts = st.number_input(
+                            "Số điểm chốt",
+                            min_value=0.0,
+                            max_value=5.0,
+                            step=0.25,
+                            value=float(cur_r.get("SoDiem", 0.5) or 0.5),
+                            key="mon_new_pts",
+                        )
+                        new_note = st.text_input("Ghi chú (tùy chọn)", value=str(cur_r.get("GhiChuDuyet", "")), key="mon_new_note")
+                        if st.form_submit_button("Lưu cập nhật điểm cộng", type="primary"):
+                            ok = update_cell_by_id_admin(
+                                "DiemCong_Requests",
+                                sel_req,
+                                {
+                                    "TrangThai": new_status,
+                                    "SoDiem": new_pts,
+                                    "GhiChuDuyet": new_note.strip(),
+                                    "UpdatedBy": f"LT_{user['MSSV']}",
+                                },
+                            )
+                            if ok:
+                                st.success(f"Đã cập nhật request `{sel_req}`!")
+                                st.rerun()
+                            else:
+                                st.error("Không tìm thấy request để cập nhật.")
+
+                st.download_button(
+                    f"⬇️ Tải CSV Điểm cộng Lớp {user['MaLop']}",
+                    class_bonus.to_csv(index=False).encode("utf-8-sig"),
+                    f"DiemCong_Lop{user['MaLop']}.csv",
+                    "text/csv",
+                )
 
     with t4:
         render_survey_cards(compact=False)
@@ -744,6 +891,7 @@ def render_student_app():
 # GIAO DIỆN GIẢNG VIÊN (ADMIN)
 # ==============================================================================
 def render_admin_app():
+    init_attendance_tabs()
     with st.sidebar:
         st.markdown("### 👩‍🏫 Giảng viên (Admin)")
         render_survey_cards(compact=True)
@@ -769,10 +917,11 @@ def render_admin_app():
     raw_p1 = safe_load("Phieu1_AI_Audit")
     raw_p2 = safe_load("Phieu2_KhaoSat")
     raw_p3 = safe_load("Phieu3_PhanBien")
+    raw_phien = safe_load("DiemDanh_Phien")
+    raw_att = safe_load("DiemDanh_Log")
+    raw_bonus = safe_load("DiemCong_Requests")
 
-    detected_classes = sorted(
-        {c for c in _normalize_id_series(raw_sv, "MaLop").tolist() if c}
-    )
+    detected_classes = sorted({c for c in _normalize_id_series(raw_sv, "MaLop").tolist() if c})
     class_options = ["Tất cả"] + (detected_classes or ["06", "07"])
 
     col_lop, col_mssv = st.columns([1, 2])
@@ -788,24 +937,25 @@ def render_admin_app():
     df_p1 = _filter_admin_df(raw_p1, lop_filter, mssv_query)
     df_p2 = _filter_admin_df(raw_p2, lop_filter, mssv_query)
     df_p3 = _filter_admin_df(raw_p3, lop_filter, mssv_query)
+    df_bonus_f = _filter_admin_df(raw_bonus, lop_filter, mssv_query)
 
-    st.caption(
-        f"Đang hiển thị — Lớp: **`{lop_filter}`** | MSSV: **`{mssv_query.strip() or 'Tất cả'}`**"
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Tổng SV", len(df_sv))
-    m2.metric("Phiếu 1 đã nộp", len(df_p1))
-    m3.metric("Phiếu 2 đã nộp", len(df_p2))
-    m4.metric("Phiếu 3 đã nộp", len(df_p3))
+    m2.metric("Phiếu 1", len(df_p1))
+    m3.metric("Phiếu 2", len(df_p2))
+    m4.metric("Phiếu 3", len(df_p3))
+    m5.metric("Request điểm cộng", len(df_bonus_f))
 
-    ta, tb, tc, td, te = st.tabs([
+    ta, t_att, t_bon, tb, tc, td, te = st.tabs([
         "Students & Nhóm",
+        "📲 Điểm danh QR & Vắng Real-time",
+        "⭐ Điểm cộng (2 lớp)",
         "Phiếu 1",
         "Phiếu 2",
         "Phiếu 3",
         "📋 Khảo sát & QR Code",
     ])
+
     with ta:
         st.dataframe(df_sv, use_container_width=True)
         st.download_button(
@@ -814,35 +964,209 @@ def render_admin_app():
             "students_export.csv",
             "text/csv",
         )
+
+    # --------------------------------- TAB ĐIỂM DANH QR & VẮNG REAL-TIME
+    with t_att:
+        st.subheader("1. Tạo phiên & Mã QR Điểm danh")
+        with st.form("create_session_form"):
+            sc1, sc2, sc3, sc4 = st.columns(4)
+            with sc1:
+                s_date = st.date_input("Ngày học", key="adm_s_date")
+            with sc2:
+                s_ca = st.selectbox("Ca học", SESSION_OPTIONS, key="adm_s_ca")
+            with sc3:
+                s_lop = st.selectbox("Mã lớp gợi ý", ["06", "07", "ALL"], key="adm_s_lop")
+            with sc4:
+                s_mins = st.number_input("Thời hạn mở QR (phút)", min_value=5, max_value=240, value=30, key="adm_s_mins")
+            s_note = st.text_input("Ghi chú phiên (tùy chọn)", placeholder="VD: Tuần 3 — Thực hành AI-Audit")
+            if st.form_submit_button("➕ Tạo phiên & Sinh mã QR", type="primary"):
+                sid = f"{str(s_date).replace('-', '')}_{s_ca.split()[0]}_{uuid.uuid4().hex[:4].upper()}"
+                tok = secrets.token_hex(4).upper()
+                exp_at = (now_dt() + timedelta(minutes=int(s_mins))).strftime("%Y-%m-%d %H:%M:%S")
+                append_row("DiemDanh_Phien", [
+                    sid, str(s_date), s_ca, s_lop, tok, exp_at, "TRUE", s_note.strip(), now_str()
+                ])
+                st.success(f"Đã tạo phiên `{sid}`! Hết hạn lúc `{exp_at}`.")
+                st.rerun()
+
+        st.divider()
+        st.subheader("2. Đối chiếu danh sách vắng Real-time & Đóng/Mở phiên")
+
+        if raw_phien.empty:
+            st.info("Chưa có phiên điểm danh nào. Hãy tạo phiên ở phía trên.")
+        else:
+            phien_ids = raw_phien["SessionID"].astype(str).tolist()[::-1]
+            c_sel, c_ref = st.columns([3, 1])
+            with c_sel:
+                sel_sid = st.selectbox(
+                    "Chọn phiên cần theo dõi",
+                    phien_ids,
+                    format_func=lambda x: (
+                        f"{x} | {raw_phien.loc[raw_phien['SessionID'] == x, 'NgayHoc'].iloc[0]} | "
+                        f"{raw_phien.loc[raw_phien['SessionID'] == x, 'CaHoc'].iloc[0]}"
+                    ),
+                    key="adm_sel_sid",
+                )
+            with c_ref:
+                st.write("")
+                st.write("")
+                if st.button("🔄 Refresh real-time", use_container_width=True):
+                    st.rerun()
+
+            cur_p = raw_phien[raw_phien["SessionID"] == sel_sid].iloc[0]
+            base_url = APP_BASE_URL or st.text_input(
+                "Đường dẫn gốc Streamlit App (dùng để ghép link QR)",
+                placeholder="https://ten-app-cua-co.streamlit.app",
+                key="adm_base_url_input",
+            ).strip().rstrip("/")
+            qr_url = f"{base_url}/?checkin={sel_sid}&token={cur_p['Token']}" if base_url else f"?checkin={sel_sid}&token={cur_p['Token']}"
+
+            qc1, qc2 = st.columns([1, 2])
+            with qc1:
+                qr_png = make_qr_bytes(qr_url)
+                st.image(qr_png, caption=f"QR phiên {sel_sid}", width=220)
+                st.download_button(
+                    "⬇️ Tải ảnh QR (PNG)",
+                    data=qr_png,
+                    file_name=f"qr_{sel_sid}.png",
+                    mime="image/png",
+                )
+            with qc2:
+                st.write(f"**Link điểm danh:** `{qr_url}`")
+                st.write(f"**Trạng thái mở:** `{cur_p.get('IsOpen', '')}` | **Hạn:** `{cur_p.get('ExpiresAt', '')}`")
+                b_open, b_close = st.columns(2)
+                with b_open:
+                    if st.button("🔓 Mở lại phiên"):
+                        update_cell_by_id_admin("DiemDanh_Phien", sel_sid, {"IsOpen": "TRUE"})
+                        st.rerun()
+                with b_close:
+                    if st.button("🔒 Khóa phiên ngay"):
+                        update_cell_by_id_admin("DiemDanh_Phien", sel_sid, {"IsOpen": "FALSE"})
+                        st.rerun()
+
+            # Tính danh sách CÓ MẶT & VẮNG real-time
+            sess_logs = raw_att[raw_att["SessionID"] == sel_sid].copy() if not raw_att.empty else pd.DataFrame()
+            present_set = set(
+                sess_logs[sess_logs["TrangThai"].astype(str).str.upper().isin(["CO_MAT", "BU_CN"])]["MSSV"].tolist()
+            ) if not sess_logs.empty else set()
+
+            base_roster = raw_sv.copy()
+            if lop_filter != "Tất cả":
+                base_roster = base_roster[base_roster["MaLop"] == lop_filter]
+
+            absent_df = base_roster[~base_roster["MSSV"].isin(present_set)].copy()
+            absent_06 = absent_df[absent_df["MaLop"] == "06"]
+            absent_07 = absent_df[absent_df["MaLop"] == "07"]
+
+            st.markdown("#### Thống kê nhanh phiên đang chọn")
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Đã có mặt / Bù", len(present_set))
+            k2.metric("Tổng VẮNG (theo lọc)", len(absent_df))
+            k3.metric("VẮNG Lớp 06", len(absent_06))
+            k4.metric("VẮNG Lớp 07", len(absent_07))
+
+            tab_v06, tab_v07, tab_comat = st.tabs([
+                f"❌ Vắng Lớp 06 ({len(absent_06)})",
+                f"❌ Vắng Lớp 07 ({len(absent_07)})",
+                f"✅ Đã có mặt ({len(sess_logs)})",
+            ])
+            show_sv_cols = [c for c in ["MSSV", "HoTen", "MaLop", "MaNhom", "Email"] if c in absent_df.columns]
+            with tab_v06:
+                st.dataframe(absent_06[show_sv_cols], use_container_width=True)
+                st.download_button(
+                    "⬇️ Tải DS Vắng Lớp 06 (CSV)",
+                    absent_06[show_sv_cols].to_csv(index=False).encode("utf-8-sig"),
+                    f"Vang_Lop06_{sel_sid}.csv",
+                    "text/csv",
+                )
+            with tab_v07:
+                st.dataframe(absent_07[show_sv_cols], use_container_width=True)
+                st.download_button(
+                    "⬇️ Tải DS Vắng Lớp 07 (CSV)",
+                    absent_07[show_sv_cols].to_csv(index=False).encode("utf-8-sig"),
+                    f"Vang_Lop07_{sel_sid}.csv",
+                    "text/csv",
+                )
+            with tab_comat:
+                st.dataframe(sess_logs, use_container_width=True)
+
+            if st.button("📌 Chốt danh sách VẮNG vào DiemDanh_Log (chỉ ghi những bạn chưa có bản ghi)"):
+                existing_all = set(sess_logs["MSSV"].tolist()) if not sess_logs.empty else set()
+                added = 0
+                for _, r in absent_df.iterrows():
+                    if r["MSSV"] not in existing_all:
+                        append_row("DiemDanh_Log", [
+                            str(uuid.uuid4())[:8], r["MSSV"], r.get("HoTen", ""),
+                            f"'{r.get('MaLop', '')}", f"'{r.get('MaNhom', '')}",
+                            sel_sid, str(cur_p["NgayHoc"]), str(cur_p["CaHoc"]),
+                            "VANG", "", "", "Chốt vắng cuối phiên", "ADMIN", now_str(),
+                        ])
+                        added += 1
+                st.success(f"Đã ghi {added} bản ghi VẮNG cho phiên `{sel_sid}`.")
+                st.rerun()
+
+        st.divider()
+        st.subheader("3. Mở lại & Cập nhật bù Chủ nhật (VANG → BU_CN)")
+        vang_logs = raw_att[raw_att["TrangThai"].astype(str).str.upper() == "VANG"].copy() if not raw_att.empty else pd.DataFrame()
+        if vang_logs.empty:
+            st.info("Hiện không có bản ghi VANG nào cần cập nhật bù.")
+        else:
+            st.dataframe(vang_logs, use_container_width=True)
+            with st.form("makeup_cn_form"):
+                sel_log_id = st.selectbox("Chọn ID bản ghi VANG cần cập nhật bù", vang_logs["ID"].astype(str).tolist())
+                mk_date = st.date_input("Ngày học bù Chủ nhật", key="adm_mk_date")
+                mk_note = st.text_input("Ghi chú đối chiếu bù", value="Đã tham gia ca bù CN (12:45–15:20)")
+                if st.form_submit_button("✅ Đổi trạng thái sang BU_CN", type="primary"):
+                    ok = update_cell_by_id_admin(
+                        "DiemDanh_Log",
+                        sel_log_id,
+                        {
+                            "TrangThai": "BU_CN",
+                            "MakeupRefDate": str(mk_date),
+                            "GhiChu": mk_note.strip(),
+                            "UpdatedBy": "ADMIN",
+                        },
+                    )
+                    if ok:
+                        st.success(f"Đã cập nhật bản ghi `{sel_log_id}` sang `BU_CN`!")
+                        st.rerun()
+                    else:
+                        st.error("Không tìm thấy bản ghi để cập nhật.")
+
+    # --------------------------------- TAB ĐIỂM CỘNG (ADMIN)
+    with t_bon:
+        st.subheader("Tổng hợp Điểm cộng (Lớp 06 & 07)")
+        if df_bonus_f.empty:
+            st.info("Chưa có request điểm cộng nào.")
+        else:
+            st.dataframe(df_bonus_f, use_container_width=True)
+            st.download_button(
+                "⬇️ Tải toàn bộ Điểm cộng (CSV)",
+                df_bonus_f.to_csv(index=False).encode("utf-8-sig"),
+                "diemcong_export.csv",
+                "text/csv",
+            )
+
     with tb:
         st.dataframe(df_p1, use_container_width=True)
-        st.download_button(
-            "Tải Phiếu 1 CSV",
-            df_p1.to_csv(index=False).encode("utf-8-sig"),
-            "phieu1_export.csv",
-            "text/csv",
-        )
+        st.download_button("Tải Phiếu 1 CSV", df_p1.to_csv(index=False).encode("utf-8-sig"), "phieu1_export.csv", "text/csv")
     with tc:
         st.dataframe(df_p2, use_container_width=True)
-        st.download_button(
-            "Tải Phiếu 2 CSV",
-            df_p2.to_csv(index=False).encode("utf-8-sig"),
-            "phieu2_export.csv",
-            "text/csv",
-        )
+        st.download_button("Tải Phiếu 2 CSV", df_p2.to_csv(index=False).encode("utf-8-sig"), "phieu2_export.csv", "text/csv")
     with td:
         st.dataframe(df_p3, use_container_width=True)
-        st.download_button(
-            "Tải Phiếu 3 CSV",
-            df_p3.to_csv(index=False).encode("utf-8-sig"),
-            "phieu3_export.csv",
-            "text/csv",
-        )
+        st.download_button("Tải Phiếu 3 CSV", df_p3.to_csv(index=False).encode("utf-8-sig"), "phieu3_export.csv", "text/csv")
     with te:
         render_survey_cards(compact=False)
 
 
-if st.session_state["is_admin"]:
+# ==============================================================================
+# ĐIỀU HƯỚNG CHÍNH (HỖ TRỢ QUÉT QR TRỰC TIẾP QUA QUERY PARAMS)
+# ==============================================================================
+qp = st.query_params
+if "checkin" in qp and "token" in qp:
+    render_qr_checkin_page(str(qp["checkin"]), str(qp["token"]))
+elif st.session_state["is_admin"]:
     render_admin_app()
 elif st.session_state["user"] is not None:
     render_student_app()
