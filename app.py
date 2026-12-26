@@ -24,6 +24,8 @@ st.set_page_config(
 
 CLASS_OPTIONS = ["06", "07"]
 SESSION_OPTIONS = [
+    "T2-Ca1 (Điểm danh Thứ 2 — Ca 1)",
+    "T2-Ca2 (Điểm danh Thứ 2 — Ca 2)",
     "T6-K1 (Offline 08:00–10:00)",
     "T6-K2 (Offline 10:00–12:00)",
     "CN-K3 (Online 12:45–15:20)",
@@ -946,6 +948,14 @@ def render_student_app():
 
     with t1:
         st.subheader("Thêm mới Phiếu 1 — Nhật ký kiểm chứng AI")
+        with st.expander("💡 Hướng dẫn & Mẫu nhập Phiếu 1 (AI-Audit Log)"):
+            st.markdown(
+                "- **Tên bài tập / Chức năng:** `API Đặt phòng nhóm — Kiểm tra trùng lịch`\n"
+                "- **1. Ý tưởng gốc:** `So sánh thời gian bắt đầu/kết thúc của phòng trước khi lưu DB, ưu tiên báo lỗi rõ ràng.`\n"
+                "- **2. Prompt & AI output:** `Hỏi LLM viết hàm validate booking; AI trả về SQL raw không parameterized.`\n"
+                "- **3. Điểm AI sai / thiếu:** `Dễ SQL injection và bỏ sót trường hợp booking giao nhau đúng phút biên.`\n"
+                "- **4. Quyết định cuối:** `Dùng ORM query có tham số, viết unit test cho các ca trùng biên và ghi log vào docs/ai-log.md.`"
+            )
         with st.form("form_p1", clear_on_submit=True):
             u = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p1u")
             task = st.text_input("Tên bài tập / Chức năng phụ trách")
@@ -970,6 +980,15 @@ def render_student_app():
 
     with t2:
         st.subheader("Thêm mới Phiếu 2 — Khảo sát nhu cầu thực tế")
+        with st.expander("💡 Hướng dẫn & Mẫu nhập Phiếu 2 (3 KHÔNG: Không Có/Không, Không giả định, Không thuật ngữ)"):
+            st.markdown(
+                "- **Đối tượng:** `Sinh viên năm 3 (Linh) — phỏng vấn sau giờ học`\n"
+                "- **Q1:** `Tìm phòng trống sát giờ kiểm tra mất 10–15 phút vì phải mở từng lịch.`\n"
+                "- **Q2:** `Chụp màn hình lịch cũ và nhắn hỏi nhóm bạn.`\n"
+                "- **Q3:** `Không biết phòng nào vừa được hủy sau 15 phút giữ chỗ.`\n"
+                "- **Q4:** `Danh sách phòng trống theo khung giờ hiện tại kèm nút giữ chỗ nhanh.`\n"
+                "- **Đối chiếu Anti-AI:** `AI đoán SV cần bản đồ 3D; thực tế SV chỉ cần lọc nhanh theo sức chứa và giờ trống.`"
+            )
         with st.form("form_p2", clear_on_submit=True):
             role = st.text_input("Đối tượng được hỏi (vai trò)")
             dt = st.date_input("Ngày thực hiện")
@@ -995,6 +1014,13 @@ def render_student_app():
 
     with t3:
         st.subheader("Thêm mới Phiếu 3 — Phản biện & phản hồi đồng đẳng")
+        with st.expander("💡 Hướng dẫn & Mẫu nhập Phiếu 3 (Phản biện chặng)"):
+            st.markdown(
+                "- **Mã nhóm được góp ý:** `0703`\n"
+                "- **1. Điểm mạnh:** `Phân chia rõ actor (SV, thủ thư) và có bảng trạng thái đặt phòng.`\n"
+                "- **2. Lỗ hổng / nghi ngờ AI:** `Chưa xử lý no-show sau 15 phút; mô tả acceptance criteria còn chung chung.`\n"
+                "- **3. Đề xuất sửa ngay:** `Thêm luồng tự hủy giữ chỗ + 2 kịch bản Gherkin cho trường hợp trễ check-in.`"
+            )
         with st.form("form_p3", clear_on_submit=True):
             u3 = st.selectbox("Unit / Chặng", UNIT_OPTIONS, key="p3u")
             target = st.text_input("Mã nhóm được góp ý (ví dụ: 0703 hoặc 0602)")
@@ -1303,6 +1329,35 @@ def render_admin_app():
     df_p2 = _filter_admin_df(raw_p2, lop_filter, mssv_query)
     df_p3 = _filter_admin_df(raw_p3, lop_filter, mssv_query)
     df_bonus_f = _filter_admin_df(raw_bonus, lop_filter, mssv_query)
+
+    # Thống kê tổng quan toàn app (Admin)
+    st.markdown("### 📈 Dashboard thống kê tổng quan toàn app")
+    s1, s2, s3, s4, s5, s6 = st.columns(6)
+    s1.metric("SV (đang lọc)", len(df_sv))
+    s2.metric("Phiếu 1–3", len(df_p1) + len(df_p2) + len(df_p3))
+    s3.metric("Phiên điểm danh", len(raw_phien))
+    s4.metric("Log điểm danh", len(raw_att))
+    s5.metric("Req điểm cộng", len(df_bonus_f))
+    s6.metric("Bài Quiz đã nộp", len(raw_qatt))
+
+    with st.expander("📊 Biểu đồ tổng hợp hoạt động toàn app", expanded=False):
+        gc1, gc2 = st.columns(2)
+        with gc1:
+            summary_counts = pd.Series({
+                "Phiếu 1": len(df_p1),
+                "Phiếu 2": len(df_p2),
+                "Phiếu 3": len(df_p3),
+                "Điểm danh": len(raw_att),
+                "Điểm cộng": len(df_bonus_f),
+                "Quiz nộp": len(raw_qatt),
+            })
+            st.bar_chart(summary_counts)
+        with gc2:
+            if not raw_att.empty and "CaHoc" in raw_att.columns:
+                st.caption("Số lượt điểm danh theo ca học (gồm T2-Ca1, T2-Ca2)")
+                st.bar_chart(raw_att["CaHoc"].value_counts())
+            else:
+                st.info("Chưa có dữ liệu điểm danh theo ca học.")
 
     ta, t_att, t_bon, t_quiz, tb, tc, td, te = st.tabs([
         "Students & Nhóm",
